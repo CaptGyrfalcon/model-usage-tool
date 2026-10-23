@@ -1,13 +1,26 @@
 const { parentPort } = require("node:worker_threads");
-const { fetchSnapshot, getModelUsage, getTrendUsage, getQuotaTimeline, queryUsageEvents, getPricingCatalog } = require("./lib.cjs");
+const { APP_DIR, currentCursorAccountKey, fetchSnapshot, getModelUsage, getTrendUsage, getQuotaTimeline, queryUsageEvents, getPricingCatalog } = require("./lib.cjs");
+const path = require('node:path');
+const { SnapshotCache, accountContext } = require('./snapshot-cache.cjs');
+const { localFirstRefresh } = require('./local-first-refresh.cjs');
+const snapshotCache = new SnapshotCache(path.join(APP_DIR, 'last-snapshot.json'));
+let bootstrapRead = false;
+let verificationPolling = false;
+let lastContext;
 const { getHistory } = require("./history.cjs");
 const { exportUsageEvents } = require("./event-export.cjs");
 const { getVerification } = require("./codex-verification.cjs");
+const { startParameterSampler } = require('./cursor-parameter-sampler.cjs');
 
 if (!parentPort) throw new Error("data-worker 必须由 worker_threads 启动");
 // Sampling remains active even when the UI is hidden or its normal refresh is slow.
-getVerification().tick().catch(() => {});
-setInterval(() => getVerification().tick().catch(() => {}), 1000).unref();
+setInterval(() => { if (verificationPolling) getVerification().tick().catch(() => {}); }, 1000).unref();
+// Synchronous history scans can occupy this worker for many seconds. Sampling
+// uses its own thread and SQLite connection so those scans cannot lose a turn.
+let cursorParameters;
+function ensureParameterSampler() {
+  return cursorParameters ||= startParameterSampler({ historyPath: getHistory().dbPath });
+}
 
 parentPort.on("message", async ({ id, task, payload } = {}) => {
   try {
@@ -22,7 +35,27 @@ parentPort.on("message", async ({ id, task, payload } = {}) => {
         data={filePath:payload.filePath};
       } else data=v.status();
     } else if (task === "fetch-snapshot") {
-      data = await fetchSnapshot(payload || {});
+      data = await localFirstRefresh({
+        context: () => accountContext(currentCursorAccountKey()),
+        load: context => {
+          if (lastContext !== undefined && lastContext !== context) parentPort.postMessage({ id, progress: true, data: null, phase: 'account-change' });
+          lastContext = context;
+          if (bootstrapRead) return null;
+          bootstrapRead = true;
+          return snapshotCache.load(context);
+        },
+        local: () => {
+          ensureParameterSampler();
+          return fetchSnapshot({ ...payload, network: false });
+        },
+        remote: () => {
+          verificationPolling = true;
+          return fetchSnapshot({ ...payload, network: true });
+        },
+        publish: (data, phase) => parentPort.postMessage({ id, progress: true, data, phase }),
+        invalidate: () => parentPort.postMessage({ id, progress: true, data: null, phase: 'account-change' }),
+        save: (data, context) => snapshotCache.save(data, context),
+      });
     } else if (task === "get-receipt") {
       data = require("./receipt.cjs").getReceipt(getHistory(), payload);
     } else if (task === "get-model-usage") {
@@ -38,7 +71,7 @@ parentPort.on("message", async ({ id, task, payload } = {}) => {
     } else if (task === "export-usage-events") {
       data = exportUsageEvents(getHistory(), payload);
     } else if (task === "health") {
-      data = { ready: true };
+      data = { ready: true, cursorParameterSampling: ensureParameterSampler().status() };
     } else {
       throw new Error(`未知后台任务：${task || "(空)"}`);
     }

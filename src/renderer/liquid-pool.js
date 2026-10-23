@@ -6,6 +6,10 @@
   const clamp = (value, min = 0, max = 100) => Math.min(max, Math.max(min, Number(value) || 0));
 
   function capacityOf(pool) {
+    if (pool?.equivalentQuota) {
+      const inferred = Number(pool.equivalentQuota.inferredTotalCents);
+      return Number.isFinite(inferred) && inferred > 0 ? inferred : null;
+    }
     const candidates = [
       pool?.capacityCents,
       pool?.quotaEstimate?.packageTotalCents,
@@ -98,9 +102,11 @@
   }
 
   function sizeScales(pools) {
-    const capacities = pools.map(capacityOf).filter(Boolean);
-    const maximum = capacities.length ? Math.max(...capacities) : null;
     return pools.map((pool) => {
+      const basis = pool.capacityBasis === "subscription-credit" ? "subscription-credit" : "equivalent-dollar";
+      const capacities = pools.filter(other => (other.capacityBasis === "subscription-credit" ? "subscription-credit" : "equivalent-dollar") === basis)
+        .map(capacityOf).filter(Boolean);
+      const maximum = capacities.length ? Math.max(...capacities) : null;
       const capacity = capacityOf(pool);
       if (!maximum || !capacity) return 1;
       // Uniform scale of any vessel: volume follows linear size cubed.
@@ -246,7 +252,8 @@
   }
 
   function combinedTank(pools) {
-    const listed = (Array.isArray(pools) ? pools : []).filter(pool => pool && !(pool.source === "devin" && !capacityOf(pool)));
+    const listed = (Array.isArray(pools) ? pools : []).filter(pool => pool && pool.capacityBasis !== "subscription-credit"
+      && !(["devin", "kimi"].includes(pool.source) && !capacityOf(pool)));
     const layers = [];
     const pushLayer = (id, name, tone, cents) => {
       layers.push({

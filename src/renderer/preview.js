@@ -52,6 +52,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
   });
   const trends = { day: makeSeries(24, true), week: makeSeries(7, false), month: makeSeries(30, false) };
   const modelRows = [
+    { label: "kimi-for-coding · 速度未知", name: "kimi-for-coding", fast: false, fastKnown: false, count: 12, input: 12000, cacheRead: 80000, cacheWrite: 0, output: 8000, effective: 20000, total: 100000, costCents: null, unpriced: 12 },
     { label: "swe-2 · 速度未知", name: "swe-2", effort: "high", fast: false, fastKnown: false, count: 30, input: 1000000, output: 500000, cacheRead: 2000000, cacheWrite: 0, effective: 1500000, total: 3500000, costCents: 1110 },
     { label: "gpt-5.6-sol · Fast", name: "gpt-5.6-sol", fast: true, fastKnown: true, count: 42, input: 11_800_000, cacheRead: 36_800_000, cacheWrite: 0, output: 2_400_000, reasoning: 740_000, effective: 14_200_000, total: 51_000_000, costCents: 8_430 },
     { label: "grok-4.6 · 标准", name: "grok-4.6", fast: false, fastKnown: true, count: 35, input: 7_700_000, cacheRead: 23_900_000, cacheWrite: 0, output: 1_400_000, reasoning: 310_000, effective: 9_100_000, total: 33_000_000, costCents: 2_150 },
@@ -59,7 +60,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     { label: "gpt-5.6-terra · 速度未知", name: "gpt-5.6-terra", fast: false, fastKnown: false, count: 18, input: 4_050_000, cacheRead: 12_200_000, cacheWrite: 0, output: 750_000, reasoning: 180_000, effective: 4_800_000, total: 17_000_000, costCents: 990 },
   ];
   const source = (label) => {
-    const origin = (row) => row.name.startsWith("swe") ? "Devin" : row.name.startsWith("grok") ? "Cursor" : row.name.startsWith("claude") ? "Claude Code" : "Codex";
+    const origin = (row) => row.name.startsWith("kimi") ? "Kimi Code" : row.name.startsWith("swe") ? "Devin" : row.name.startsWith("grok") ? "Cursor" : row.name.startsWith("claude") ? "Claude Code" : "Codex";
     const rows = modelRows.filter((row) => label === "全部" || origin(row) === label);
     return { label, periodLabel: "最近 30 天", eventCount: rows.reduce((sum, row) => sum + row.count, 0), costAvailable: true, costCoveragePercent: 93.4, modelBreakdowns: { coarse: rows, speed: rows, exact: rows }, trends };
   };
@@ -72,6 +73,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
       cursor: { ...source("Cursor"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
       codex: { ...source("Codex"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
       claude: { ...source("Claude Code"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
+      kimi: { ...source("Kimi Code"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
       devin: { ...source("Devin"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
     },
   });
@@ -142,6 +144,16 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
       { pool: "devin-1440:preview", name: "每日", windowMinutes: 1440, usedPercent: 0, percentRemaining: 100, resetsAt: now + 8 * 3600000, sampledAt: now },
       { pool: "devin-10080:preview", name: "每周", windowMinutes: 10080, usedPercent: 18.75, percentRemaining: 81.25, resetsAt: now + 4 * 86400000, sampledAt: now },
     ] } };
+  data.kimi = { planName: "Kimi Code（套餐未知）", files: 1, scanErrors: [],
+    tokens: { today: { total: 100000 }, month: { total: 100000 } }, requests: { today: 12 },
+    costs: { month: { equivalentCostCents: null, coveragePercent: 0, pricedEvents: 0 } },
+    subscription: { ok: true, sampledAt: now }, quota: { windows: [
+      { id: "kimi-300", pool: "kimi-300:preview", name: "5 小时", windowMinutes: 300, usedPercent: 25, percentRemaining: 75, resetsAt: now + 2 * 3600000, sampledAt: now },
+      { id: "kimi-10080", pool: "kimi-10080:preview", name: "每周", windowMinutes: 10080, usedPercent: 40, percentRemaining: 60, resetsAt: now + 4 * 86400000, sampledAt: now },
+      { id: "kimi-month-total", pool: "kimi-month-total:preview", name: "月度总额度", windowMinutes: null, usedPercent: 10, percentRemaining: 90, resetsAt: now + 15 * 86400000, sampledAt: now },
+      { id: "kimi-month-code", pool: "kimi-month-code:preview", name: "月度 Code", windowMinutes: null, usedPercent: 8, percentRemaining: 92, resetsAt: now + 15 * 86400000, sampledAt: now },
+    ] } };
+  data.sourceStatus.kimi = { ok: true }; data.sources.kimi = source("Kimi Code");
   data.sourceStatus.devin = { ok: true };
   data.sources.devin = source("Devin");
   data.quotaInsights = [
@@ -152,19 +164,50 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     { id: "claude-300", label: "Claude 5 小时", usedPercent: 65, remainingPercent: 35, resetsAt: now + 18 * 60_000, forecast: { status: "safe", exhaustionAt: now + 2.5 * 3_600_000 } },
     { id: "claude-10080", label: "Claude 每周", usedPercent: 15, remainingPercent: 85, resetsAt: now + 6.8 * 86_400_000, forecast: { status: "safe", exhaustionAt: now + 26 * 86_400_000 } },
   ];
+  data.quotaInsights.push(...data.kimi.quota.windows.map(w => ({ id: w.id, label: `Kimi Code ${w.name}`, usedPercent: w.usedPercent, remainingPercent: w.percentRemaining, resetsAt: w.resetsAt, forecast: { status: "unknown" } })));
   data.claude.quota.primary = data.claude.quota.windows[0];
   data.quotaInsights.push(...data.devin.quota.windows.map(w => ({ id: `devin-${w.windowMinutes}`, label: `Devin ${w.name}`,
     usedPercent: w.usedPercent, remainingPercent: w.percentRemaining, resetsAt: w.resetsAt, forecast: { status: "unknown", exhaustionAt: null } })));
   data.claude.quota.secondary = data.claude.quota.windows[1];
   const previewQuery = new URLSearchParams(location.search);
+  const sharedPreview = previewQuery.get("subscription") === "x";
+  if (sharedPreview) {
+    const startsAt = now - 2.5 * 86400000, resetsAt = now + 4.5 * 86400000;
+    Object.assign(data, { subscriptionKind: "x-subscription", planName: "X Premium（演示）", accountKey: "preview",
+      quotaCycleStart: startsAt, quotaCycleEnd: resetsAt,
+      usageStatus: { ok: true, available: true, sampledAt: now }, costs: { cycleCents: 0 } });
+    Object.assign(data.cursorModels, { name: "X 共享周额度", hint: "Grok / Cursor · 共享周额度",
+      percentUsed: 17.333333333333332, officialPercentUsed: 17.333333333333332, percentRemaining: 82.66666666666667,
+      quotaPool: "cursor-weekly", samplePool: "cursor-weekly:preview", windowMinutes: 10080, startsAt, resetsAt,
+      startsEstimated: false, speedUsage: { normal: 0, fast: 0, unknown: 100, total: 100 },
+      quotaEstimate: { usedCents: 1300, inferredTotalCents: 7500, packageTotalCents: 7500,
+        inferredRemainingCents: 6200, packageTotalSource: "cursor-api", estimateStatus: "server-weekly-credit" },
+      equivalentQuota: { usedCents: 3200, inferredTotalCents: 3200 / (17.333333333333332 / 100),
+        packageTotalCents: 3200 / (17.333333333333332 / 100),
+        inferredRemainingCents: 3200 / (17.333333333333332 / 100) - 3200,
+        packageTotalSource: "model-equivalent-inferred", estimateStatus: "conditional-model-equivalent", basis: "model-equivalent",
+        sampledAt: now, startsAt, resetsAt, requestCount: 100, unknownFastCount: 100, stale: false } });
+    data.otherModels = null;
+    data.tokens.d30 = { total: 18000000, effective: 4500000 };
+    data.costs.all30Equivalent = { equivalentCostCents: 3200, coveragePercent: 100 };
+    data.eventCount = 260;
+    data.quotaInsights = data.quotaInsights.filter(q=>q.id!=="cursor-api").map(q=>q.id==="cursor-models"
+      ? { ...q, label: "X 共享周额度", usedPercent: data.cursorModels.percentUsed, remainingPercent: data.cursorModels.percentRemaining, resetsAt,
+        forecast: { status: "safe", exhaustionAt: now + 11.9 * 86400000 } } : q);
+  }
   const previewSettings = { opacity: 0.96, compact: false, orbMode: previewQuery.get("orb") === "1", orbPool: previewQuery.get("orbPool") || "cursor-models", orbDisplayMode: previewQuery.get("orbDisplay") || "quota", orbPoolShape: previewQuery.get("shape") || "sphere", orbPoolCombined: previewQuery.get("combined") === "1", intervalMs: 30_000, activeTab: previewQuery.get("tab") || "models", modelRange: "month1", modelPrecision: "speed", trendRange: "day", trendMetric: "total", trendBreakdown: true, trendSpeedBreakdown: previewQuery.get("speed") === "1", dataSource: "all", quotaLevelPool: previewQuery.get("pool") || "cursor-models", eventSource: "all", pricingSource: "all", tokenDisplayVersion: 2, smartDock: false, privacyMode: previewQuery.get("privacy") === "1", quotaAlerts: false, alertThreshold: 20, taskbarMeters: true, taskbarMetersSecondary: true };
   const previewEvents = [
+    { source: "kimi", timestamp: now - 20000, model: "kimi-for-coding", fast: false, fastKnown: false, input: 12000, cacheRead: 80000, cacheWrite: 0, output: 8000, equivalentCostCents: null },
     { source: "devin", timestamp: now - 30000, model: "swe-2-high", effort: "high", fast: false, fastKnown: false, input: 1000000, output: 500000, cacheRead: 2000000, cacheWrite: 0, equivalentCostCents: 1110 },
     { source: "codex", timestamp: now - 90_000, model: "gpt-5.6-sol", effort: "high", fast: true, fastKnown: true, input: 120_000, output: 24_000, cacheRead: 410_000, cacheWrite: 36_000, equivalentCostCents: 86 },
     { source: "cursor", timestamp: now - 25 * 60_000, model: "grok-4.6", effort: null, fast: false, fastKnown: true, input: 88_000, output: 16_000, cacheRead: 260_000, cacheWrite: 0, equivalentCostCents: 42 },
     { source: "cursor", timestamp: now - 3 * 60 * 60_000, model: "composer-2.5", effort: null, fast: true, fastKnown: true, input: 54_000, output: 11_000, cacheRead: 190_000, cacheWrite: 8_000, equivalentCostCents: 31 },
     { source: "codex", timestamp: now - 26 * 60 * 60_000, model: "gpt-5.6-terra", effort: "medium", fast: false, fastKnown: false, input: 40_000, output: 9_000, cacheRead: 120_000, cacheWrite: 0, equivalentCostCents: 18 },
   ];
+  if (sharedPreview) previewEvents.unshift({ source: "cursor", timestamp: now - 60000, model: "grok-4.7", fastKnown: false,
+    input: 24000, output: 1200, cacheRead: 84000, cacheWrite: 0, equivalentCostCents: 11.72,
+    billingCurrency: "USD", billingAmount: "0.0000000000", billingKind: "official",
+    billingBasis: { source: "cursor-dashboard-v2", usageType: "included" } });
   const previewPricingCurrent = {
     id: 2,
     fetchedAt: now,
@@ -198,6 +241,12 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     },
   };
   previewPricingCurrent.modelsBySource.devin = { "swe-2": { standard: { short: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 } } } };
+  previewPricingCurrent.modelsBySource.kimi = {
+    "k3-256k": { standard: { short: { input: 3, output: 15, cacheRead: .3, cacheWrite: 3, cacheWrite1h: 6 } } },
+    "k3.1-pro": { standard: { short: { input: 2, output: 10, cacheRead: .2, cacheWrite: 2 } } },
+    "k3.1-pro-highspeed": { speedLabel: "HighSpeed", standard: { short: { input: 4, output: 20, cacheRead: .2, cacheWrite: 4 } } },
+    "kimi-k2.7-code-highspeed": { speedLabel: "HighSpeed", standard: { short: { input: 1.9, output: 8, cacheRead: .38, cacheWrite: null } } },
+  };
   const flattenPreviewPricing = (snapshot, source = "all") => {
     const rows = [];
     for (const [catalog, models] of Object.entries(snapshot.modelsBySource || {})) {
@@ -206,7 +255,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
         for (const speed of ["standard", "fast"]) {
           const tier = model[speed];
           if (!tier?.short) continue;
-          rows.push({ source: catalog, model: name, speed, speedLabel: speed === "fast" ? "Fast" : "非 Fast", context: "default", contextLabel: tier.long ? "默认上下文" : "全部上下文", ...tier.short });
+          rows.push({ source: catalog, model: name, speed, speedLabel: model.speedLabel || (speed === "fast" ? "Fast" : "非 Fast"), context: "default", contextLabel: tier.long ? "默认上下文" : "全部上下文", ...tier.short });
           if (tier.long) rows.push({ source: catalog, model: name, speed, speedLabel: speed === "fast" ? "Fast" : "非 Fast", context: "long", contextLabel: "长上下文", ...tier.long });
         }
       }
@@ -233,16 +282,28 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     });
   };
   const previewTimeline = (pool = "cursor-models", cycleKey = "reset:current") => {
+    if (sharedPreview && ["cursor-models", "cursor-weekly", "other-models"].includes(pool)) pool = "cursor-weekly";
     let cycles = previewCycles, series = previewSeries(cycleKey);
-    if (pool.startsWith("devin-")) {
-      const window = data.devin.quota.windows.find(w => `devin-${w.windowMinutes}` === pool);
-      const duration = window.windowMinutes * 60000;
+    if (pool === "cursor-weekly") {
+      cycles = [0,1].map(index=>{
+        const endAt = data.cursorModels.resetsAt - index * 7 * 86400000, startAt = endAt - 7 * 86400000;
+        return { key: index ? "reset:prev" : "reset:current", current: !index, label: `${index ? "上期" : "当前"} · 共享周额度`,
+          startAt, endAt, sampleCount: 24, startRemaining: 100, endRemaining: index ? 40 : data.cursorModels.percentRemaining,
+          reference: { startAt, endAt, estimated: false } };
+      });
+      const cycle = cycles.find(c=>c.key===cycleKey) || cycles[0];
+      series = Array.from({length:24},(_,index)=>({at:cycle.startAt+index/23*(Math.min(now,cycle.endAt)-cycle.startAt),
+        usedPercent: index/23*(100-cycle.endRemaining), remainingPercent:100-index/23*(100-cycle.endRemaining)}));
+    }
+    if (pool.startsWith("devin-") || pool.startsWith("kimi-")) {
+      const window = pool.startsWith("kimi-") ? data.kimi.quota.windows.find(w => w.id === pool) : data.devin.quota.windows.find(w => `devin-${w.windowMinutes}` === pool);
+      const duration = (window.windowMinutes || 30 * 1440) * 60000;
       cycles = [0, 1].map(index => {
         const endAt = window.resetsAt - index * duration, startAt = endAt - duration;
         return { key: index ? "reset:prev" : "reset:current", current: !index,
           label: `${index ? "上期" : "当前"} · ${window.name}`, startAt, endAt, sampleCount: 24,
           startRemaining: 100, endRemaining: index ? 60 : window.percentRemaining,
-          reference: { startAt, endAt, estimated: true } };
+          reference: pool.startsWith("kimi-month-") ? null : { startAt, endAt, estimated: true } };
       });
       const cycle = cycles.find(c => c.key === cycleKey) || cycles[0];
       series = Array.from({ length: 24 }, (_, index) => ({
@@ -253,12 +314,14 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     }
     return {
     pools: [
-      { id: "cursor-models", label: "Cursor 模型池", hasData: true },
-      { id: "other-models", label: "Cursor 三方模型池", hasData: true },
+      { id: "cursor-models", label: "Cursor 模型池", hasData: !sharedPreview },
+      { id: "cursor-weekly", label: "X 共享周额度", hasData: sharedPreview },
+      { id: "other-models", label: "Cursor 三方模型池", hasData: !sharedPreview },
       { id: "codex-300", label: "Codex 5 小时", hasData: true },
       { id: "codex-10080", label: "Codex 每周", hasData: true },
       { id: "claude-300", label: "Claude 5 小时", hasData: true },
       { id: "claude-10080", label: "Claude 每周", hasData: true },
+      ...data.kimi.quota.windows.map(w => ({ id: w.id, label: `Kimi Code ${w.name}`, source: "kimi", hasData: true })),
       { id: "devin-1440", label: "Devin 每日", hasData: true },
       { id: "devin-10080", label: "Devin 每周", hasData: true },
       { id: "deepseek-balance-CNY", label: "DeepSeek CNY 余额", hasData: true },
@@ -301,6 +364,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
         { source: "cursor", model: "claude-opus-4-6", costCents: 1456, input: 400000, cacheRead: 42000000, cacheWrite: 120000, output: 180000, count: 38, unpriced: 0 },
         { source: "cursor", model: "grok-4.6", costCents: 176, input: 100000, cacheRead: 6000000, cacheWrite: 0, output: 62800, count: 12, unpriced: 0 },
         { source: "codex", model: "gpt-5.6", costCents: 62, input: 100000, cacheRead: 12931400, cacheWrite: 0, output: 50000, count: 13, unpriced: 0 },
+        { source: "kimi", model: "kimi-for-coding", costCents: null, input: 12000, cacheRead: 80000, cacheWrite: 0, output: 8000, count: 12, unpriced: 12 },
         { source: "devin", model: "swe-2-high", costCents: 1110, input: 1000000, cacheRead: 2000000, cacheWrite: 0, output: 500000, count: 30, unpriced: 0 },
       ].filter((r) => source === "all" || r.source === source);
       rows.forEach((row) => { row.effort = row.source === "codex" ? "high" : "medium"; row.fast = row.source === "codex"; });
@@ -315,7 +379,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
         ...window.TrendRange.labels(range.boundaries[index], range.boundaries[index + 1], range.bucket),
       }));
       const source = (label) => ({ label, costAvailable: true, costCoveragePercent: 100, trends: { custom: series } });
-      return { range, sources: { all: source("全部"), cursor: source("Cursor"), codex: source("Codex"), claude: source("Claude Code"), devin: source("Devin") } };
+      return { range, sources: { all: source("全部"), cursor: source("Cursor"), codex: source("Codex"), claude: source("Claude Code"), devin: source("Devin"), kimi: source("Kimi Code") } };
     },
     getQuotaTimeline: async (payload = {}) => {
       const pool = payload.pool || previewSettings.quotaLevelPool;
@@ -380,4 +444,6 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     onWindowState: (callback) => { listeners.windowState.push(callback); return () => {}; },
     onWindowMotion: () => () => {},
   };
+  // Synthetic-only entry point for startup/cache UI regression checks.
+  window.previewSnapshot = next => listeners.snapshot.forEach(callback => callback(next));
 }

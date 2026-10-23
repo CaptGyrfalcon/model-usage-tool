@@ -23,6 +23,8 @@ credentials.json
 session.json
 settings.json
 history.json
+last-snapshot.json
+last-snapshot.json.*.tmp
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

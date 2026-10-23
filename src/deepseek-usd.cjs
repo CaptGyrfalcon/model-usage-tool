@@ -11,11 +11,12 @@ function validRate(rate, requested) {
     && Number.isFinite(rate.rate) && rate.rate > 0
     && Date.parse(rate.date) <= Date.parse(requested) && Date.parse(requested)-Date.parse(rate.date) <= 10*DAY;
 }
-async function fetchHistoricalUsdRate(history, date, { fetchFn = fetch, now = Date.now() } = {}) {
+async function fetchHistoricalUsdRate(history, date, { fetchFn = fetch, now = Date.now(), cachedOnly = false } = {}) {
   if (!validDate(date)) throw new Error('DeepSeek 消费日期无效');
   const key=`fx:ecb:CNY:USD:${date}`;
   const cached=history.loadCache(key)?.value;
   if(validRate(cached,date)) return cached;
+  if(cachedOnly) throw new Error('历史美元汇率等待联网同步');
   const response=await fetchFn(rateUrl(date),{headers:{Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(15000)});
   if(!response.ok) throw new Error('历史美元汇率暂不可用');
   const body=await response.json();

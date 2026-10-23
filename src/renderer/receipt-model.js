@@ -18,7 +18,8 @@
     if (/mistral|codestral|devstral|ministral|pixtral|magistral/.test(m)) return "mistral";
     if (/llama/.test(m)) return "meta";
     if (/minimax/.test(m)) return "minimax";
-    if (/kimi|moonshot/.test(m)) return "moonshot";
+    if (/kimi|^k[23](?:[.-]|$)/.test(m)) return "kimi";
+    if (/moonshot/.test(m)) return "moonshot";
     if (/composer|^(?:cursor-)?(?:auto|default)(?:-|$)/.test(m)) return "cursor";
     return null;
   }
@@ -27,7 +28,7 @@
     return { splitEffort: period === "day", splitSpeed: period === "day" || period === "week" };
   }
   const providerNames = { openai: "OpenAI", anthropic: "Anthropic", cursor: "Cursor", grok: "xAI", zai: "Z.ai",
-    gemini: "Google", gemma: "Google", deepseek: "DeepSeek", devin: "Cognition", qwen: "Alibaba", mistral: "Mistral", meta: "Meta", minimax: "MiniMax", moonshot: "Moonshot" };
+    gemini: "Google", gemma: "Google", deepseek: "DeepSeek", devin: "Cognition", qwen: "Alibaba", mistral: "Mistral", meta: "Meta", minimax: "MiniMax", moonshot: "Moonshot", kimi: "Kimi" };
   const effortOrder = ["ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none", "unknown"];
   const tierOrder = { astra: 0, sol: 1, terra: 2, luna: 3, opus: 0, sonnet: 1, haiku: 2,
     ultra: 0, pro: 1, flash: 2, lite: 3, large: 0, medium: 1, small: 2, mini: 3, nano: 4 };

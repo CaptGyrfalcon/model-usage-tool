@@ -270,3 +270,7 @@ body.fullscreen .ov-missing { align-self: start; }
   .ov-ring-value { stroke: Highlight; }
   .ov-logo img { filter: none; }
 }
+
+.ov-share rect.kimi { fill: #82b9f4; }
+.ov-share-legend .kimi { --dot: #82b9f4; }
+.ov-logo.kimi { background: rgba(130,185,244,.12); }

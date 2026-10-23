@@ -1,6 +1,7 @@
 const $ = (id) => document.getElementById(id);
 
 let snapshot = { ok: false, loading: true, data: null };
+let snapshotPushed = false;
 let windowState = { fullscreen: false };
 let modelUsage = null;
 let modelUsageRequest = 0;
@@ -128,7 +129,7 @@ function formatRequestUsd(event, cents) {
   return Math.abs(dollars)<0.000001 ? "<$0.000001" : `$${dollars.toFixed(6)}`;
 }
 
-const SOURCE_NAMES = { cursor: "Cursor", codex: "Codex", claude: "Claude Code", deepseek: "DeepSeek Harness", devin: "Devin" };
+const SOURCE_NAMES = { cursor: "Cursor", codex: "Codex", claude: "Claude Code", deepseek: "DeepSeek Harness", devin: "Devin", kimi: "Kimi Code" };
 function formatBalance(value, currency = "CNY") {
   return value == null || !Number.isFinite(Number(value)) ? "—" : `${currency === "CNY" ? "¥" : "$"}${Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4, useGrouping: false })}`;
 }
@@ -238,10 +239,17 @@ function quotaPools(d) {
     });
   };
   if (d.cursorModels) {
-    addPool("cursor-models", "Cursor 模型池", d.cursorModels.percentUsed, d.cursorModels.percentRemaining, "Grok / Composer", 2, d.cursorModels.speedUsage, {
-      capacityCents: window.LiquidPool.capacityOf(d.cursorModels),
-      usedCents: Number(d.cursorModels.quotaEstimate?.usedCents) || null,
-      capacityEstimated: d.cursorModels.quotaEstimate?.packageTotalSource !== "cursor-api",
+    const shared = d.subscriptionKind === "x-subscription";
+    const displayQuota = shared ? d.cursorModels.equivalentQuota || {} : d.cursorModels.quotaEstimate || {};
+    addPool("cursor-models", shared ? "X 共享周额度" : "Cursor 模型池", d.cursorModels.expired ? null : d.cursorModels.percentUsed,
+      d.cursorModels.percentRemaining, shared ? `Grok / Cursor · ${formatQuotaReset(d.cursorModels.resetsAt) || "重置时间未知"}` : "Grok / Composer", 2, d.cursorModels.speedUsage, {
+      capacityCents: shared ? finiteOrNull(displayQuota.inferredTotalCents) : window.LiquidPool.capacityOf(d.cursorModels),
+      usedCents: finiteOrNull(displayQuota.usedCents),
+      capacityEstimated: shared || displayQuota.packageTotalSource !== "cursor-api",
+      capacityBasis: shared && displayQuota.inferredTotalCents == null ? "subscription-credit" : "equivalent-dollar",
+      capacityLabel: shared ? `反推等效周额度 ${displayQuota.inferredTotalCents == null ? "待反推" : `≈${formatUsd(displayQuota.inferredTotalCents)}`}${displayQuota.stale ? "（上次估算）" : ""}` : null,
+      resetsAt: d.cursorModels.resetsAt,
+      startsAt: d.cursorModels.startsAt,
     });
   }
   if (d.otherModels) {
@@ -285,6 +293,12 @@ function quotaPools(d) {
     addPool(`devin-window-${quota.windowMinutes}`, `Devin · ${quota.name}`, quota.usedPercent, quota.percentRemaining,
       `${formatQuotaReset(quota.resetsAt) || "重置时间未知"}${d.devin.subscription?.cached ? " · 缓存" : ""}`, 2, null,
       { source: "devin", windowMinutes: quota.windowMinutes, capacityCents: null, capacityLabel: "订阅额度 · 美元容量未知" });
+  }
+  for (const quota of d.kimi?.quota?.windows || []) {
+    if (quota.expired) continue;
+    addPool(quota.id, `Kimi Code · ${quota.name}`, quota.usedPercent, quota.percentRemaining,
+      `${formatQuotaReset(quota.resetsAt) || "重置时间未知"}${d.kimi.subscription?.cached ? " · 缓存" : ""}`, 2, null,
+      { source: "kimi", windowMinutes: quota.windowMinutes, capacityCents: null, capacityLabel: "订阅额度 · 美元容量未知" });
   }
   return pools;
 }
@@ -374,6 +388,8 @@ function quotaInsightsForDisplay(d) {
 }
 
 function selectedQuotaPool(pools) {
+  // A missing/expired Kimi window remains an unknown Kimi selection.
+  if (String(settings.orbPool).startsWith("kimi-")) return pools.find(pool => pool.id === settings.orbPool);
   return pools.find((pool) => pool.id === settings.orbPool)
     || (String(settings.orbPool).startsWith("codex-") ? pools.find((pool) => pool.source === "codex") : null)
     || (String(settings.orbPool).startsWith("claude-") ? pools.find((pool) => pool.source === "claude") : null)
@@ -800,7 +816,9 @@ function renderCombinedPoolCard(tank, shape) {
       <b>${escapeHtml(tank.name)}</b>
       <strong>${escapeHtml(pct)}<small>${tank.hasMonthly ? " 合计待用" : " 合计可用"}</small></strong>
       <span>${escapeHtml(liquidCapacityText(tank))}</span>
+      ${snapshot.data?.kimi ? "<span>Kimi Code 美元容量未知，额度请查看独立池</span>" : ""}
       ${snapshot.data?.devin ? "<span>Devin 美元容量未知，额度请查看独立池</span>" : ""}
+      ${snapshot.data?.subscriptionKind === "x-subscription" ? "<span>X 周池金额按已采集 Cursor 模型等值与服务端比例反推；仅作估算参考</span>" : ""}
       ${legend}
     </div>
   </article>`;
@@ -845,8 +863,9 @@ function renderOrb(d) {
     $("orbPercent").textContent = "—";
     $("orbValueLabel").textContent = displayMode === "pool" ? "可用" : "已用";
     $("orbCapacity").textContent = "";
-    $("orbPoolName").textContent = snapshot.loading ? "正在同步" : "暂无额度";
-    $("orbPoolDetail").textContent = snapshot.error || "等待可用额度池";
+    const kimiSelected = String(settings.orbPool).startsWith("kimi-");
+    $("orbPoolName").textContent = kimiSelected ? "Kimi Code" : snapshot.loading ? "正在同步" : "暂无额度";
+    $("orbPoolDetail").textContent = kimiSelected ? d?.kimi?.subscription?.error || "额度未知或已重置，等待新采样" : snapshot.error || "等待可用额度池";
     return;
   }
   const pct = (value) => selected.precision === 2 ? formatCursorPct(value) : formatPct(value);
@@ -907,17 +926,18 @@ function changeOrbPool(direction) {
   renderOrb(snapshot.data);
 }
 
-const OVERVIEW_SOURCES = ["cursor", "codex", "claude", "devin", "deepseek"];
-const OVERVIEW_BRAND_ICONS = { cursor: "cursor", codex: "openai", claude: "anthropic", devin: "devin", deepseek: "deepseek" };
-const OVERVIEW_CARD_IDS = { cursor: "cursorPool", codex: "codexPool", claude: "claudePool", devin: "devinPool", deepseek: "deepseekPool" };
+const OVERVIEW_SOURCES = ["cursor", "codex", "claude", "devin", "kimi", "deepseek"];
+const OVERVIEW_BRAND_ICONS = { cursor: "cursor", codex: "openai", claude: "anthropic", devin: "devin", kimi: "kimi", deepseek: "deepseek" };
+const OVERVIEW_CARD_IDS = { cursor: "cursorPool", codex: "codexPool", claude: "claudePool", devin: "devinPool", kimi: "kimiPool", deepseek: "deepseekPool" };
 const OVERVIEW_MISSING_HINTS = {
   cursor: "Cursor 当前额度暂不可用",
   codex: "未找到可读取的 Codex 本机会话",
   claude: "未找到可读取的 Claude Code 本机会话",
+  kimi: "未找到 Kimi Code 数据，请先登录本机 Kimi Code；支持 KIMI_CODE_HOME、KIMI_SESSIONS_DIR、KIMI_USAGE_CREDENTIALS_FILE。",
   devin: "未找到 Devin 数据，请先登录本机 Devin CLI；支持 DEVIN_HOME、DEVIN_SESSIONS_DB 与 DEVIN_USAGE_CREDENTIALS_FILE。",
   deepseek: "未找到 DeepSeek Harness 数据。默认读取 ~/.dsh；支持 DSH_HOME、DSH_SESSIONS_DIR 与 DEEPSEEK_API_KEY。",
 };
-const OVERVIEW_SHORT_NAMES = { cursor: "Cursor", codex: "Codex", claude: "Claude", devin: "Devin", deepseek: "DeepSeek" };
+const OVERVIEW_SHORT_NAMES = { cursor: "Cursor", codex: "Codex", claude: "Claude", devin: "Devin", kimi: "Kimi Code", deepseek: "DeepSeek" };
 const overviewExpanded = new Set();
 let overviewHtml = "";
 
@@ -1019,31 +1039,48 @@ function overviewStatusChips(state, extra = []) {
 }
 
 function overviewCursor(d) {
+  const shared = d.subscriptionKind === "x-subscription";
   const models = d.cursorModels;
   const other = d.otherModels;
   if (!models && !other) return null;
-  const modelsQuota = models?.quotaEstimate || {};
+  const modelsQuota = shared ? models?.equivalentQuota || {} : models?.quotaEstimate || {};
   const modelsCost = models?.apiEquivalent || {};
   const otherQuota = other?.quotaEstimate || {};
   const otherCost = other?.apiEquivalent || {};
   const included = other?.includedCents || {};
   const modelsInsight = overviewInsight(d, "cursor-models", "cursor");
   const otherInsight = overviewInsight(d, "cursor-api", "cursor");
-  const poolWindow = (pool, label, sub, insight) => pool
+  const poolWindow = (pool, label, sub, insight) => pool && !pool.expired && !(pool.resetsAt && pool.resetsAt <= Date.now())
     ? { label, used: pool.percentUsed, remaining: finiteOrNull(pool.percentRemaining) ?? (finiteOrNull(pool.percentUsed) == null ? null : 100 - Number(pool.percentUsed)), sub, insight, title: `${label} · ${pool.hint || ""}` }
     : { label, state: "unknown", sub: "暂不可用" };
   const windows = [
-    poolWindow(models, "Cursor 模型", `已用 ${formatUsd(modelsQuota.usedCents)} / ${modelsQuota.inferredTotalCents == null ? "待确认" : formatUsd(modelsQuota.inferredTotalCents)}`, modelsInsight),
-    poolWindow(other, "三方模型", `已计 ${formatUsd(included.used)} / ${formatUsd(included.limit ?? otherQuota.packageTotalCents)}`, otherInsight),
+    poolWindow(models, shared ? "共享周额度" : "Cursor 模型", `${shared ? "模型等值" : "已用"} ${formatUsd(modelsQuota.usedCents)} / ${modelsQuota.inferredTotalCents == null ? "待反推" : `${shared ? "≈" : ""}${formatUsd(modelsQuota.inferredTotalCents)}`}${shared && modelsQuota.stale ? " · 上次估算" : ""}`, modelsInsight),
+    ...(!shared ? [poolWindow(other, "三方模型", `已计 ${formatUsd(included.used)} / ${formatUsd(included.limit ?? otherQuota.packageTotalCents)}`, otherInsight)] : []),
   ];
-  const detail = [
-    models ? overviewGroup(`Cursor 模型 · ${models.hint || "Grok / Composer"}`, [
-      overviewKv("已用 / 套餐额度", `${formatUsd(modelsQuota.usedCents)} <em>/ ${modelsQuota.inferredTotalCents == null ? "池总额待确认" : formatUsd(modelsQuota.inferredTotalCents)}</em>`),
-      overviewKv("剩余额度", formatUsd(modelsQuota.inferredRemainingCents)),
+  const totals = d.costs?.all30Equivalent || {};
+  const detail = overviewGroup("Cursor 累计 · 所有已采集账号", [
+    overviewKv("今日总 Token", overviewTokens(d.tokens?.today?.total)),
+    overviewKv("近 30 天总 Token", overviewTokens(d.tokens?.d30?.total)),
+    overviewKv("近 30 天模型美元等值", formatUsd(totals.equivalentCostCents)),
+    overviewKv("近 30 天已采集请求", formatInteger(d.eventCount)),
+  ], overviewNotes("请求、模型、趋势、小票和导出累计包含新旧账号历史；下方额度只表示当前登录账号，不能跨账号相加。")) + [
+    models ? overviewGroup(`当前账号 · ${shared ? "共享周额度" : "Cursor 模型"} · ${models.hint || "Grok / Composer"}`, [
+      overviewKv(shared ? "模型等值已用 / 反推周额度" : "已用 / 套餐额度", `${formatUsd(modelsQuota.usedCents)} <em>/ ${modelsQuota.inferredTotalCents == null ? "待反推" : `${shared ? "≈" : ""}${formatUsd(modelsQuota.inferredTotalCents)}`}</em>`),
+      overviewKv(shared ? "等效剩余额度（估算）" : "剩余额度", `${shared && modelsQuota.inferredRemainingCents != null ? "≈" : ""}${formatUsd(modelsQuota.inferredRemainingCents)}`),
       overviewKv("本周期 API 等效", formatUsd(modelsCost.equivalentCostCents)),
+      shared && overviewKv("本周期 Cursor 实际计费", d.usageStatus?.available === false ? "—" : formatUsd(d.costs?.cycleCents)),
+      shared && overviewKv("服务端原始额度账本", `${formatUsd(models.quotaEstimate?.usedCents)} <em>/ ${formatUsd(models.quotaEstimate?.packageTotalCents)}</em>`),
       overviewKv("总 Token / 有效", `${formatTokens(models.tokens?.total)} <em>/ ${formatTokens(models.tokens?.effective)}</em>`),
       modelsInsight && overviewKv("耗尽预测", escapeHtml(forecastText(modelsInsight))),
-    ], overviewCostParts(modelsCost) + overviewNotes(models.message)) : "",
+    ], overviewCostParts(modelsCost) + overviewNotes(models.message,
+      shared ? `等效周额度 = 本周已采集 Included Cursor 模型等值 ÷ 服务端已用比例；金额按官方模型价格反推，百分比和重置仍来自服务端。估算假设共享池消耗来自已采集的 Cursor 请求；其它产品、其它设备、模型组合或速度变化会影响结果。三方模型使用额外 credits，实际计费独立展示。${modelsQuota.unknownFastCount ? "未知速度暂按普通价，确认 Fast 后反推金额会更新。" : ""}${modelsQuota.estimateStatus === "other-shared-product-usage" ? "本周发现其它产品共享用量，等效总额暂无法反推。" : ""}${modelsQuota.stale ? `金额保留上次估算，采样 ${formatDateTime(modelsQuota.sampledAt)}。` : ""}` : "",
+      d.usageStatus?.error ? `${d.usageStatus.error} · 账单原采样 ${d.usageStatus.sampledAt ? formatDateTime(d.usageStatus.sampledAt) : "尚未成功"}` : "")) : "",
+    shared ? overviewGroup("额外用量 · 服务端月汇总", [
+      overviewKv("额外用量已计", formatUsd(d.onDemand?.usedCents)),
+      overviewKv("credits 已用", formatUsd(d.onDemand?.creditsUsedCents)),
+      overviewKv("月度额外用量上限", formatUsd(d.onDemand?.limitCents)),
+      overviewKv("预付 credits 余额", "—"),
+    ], overviewNotes("月汇总是账号级数据，可能包含 Grok 等其它产品；当前未采集预付余额，未设置的上限保持未知。")) : "",
     other ? overviewGroup(`三方模型 · ${other.hint || "Claude / GPT 等"}`, [
       overviewKv("官方已计 / 套餐额度", `${formatUsd(included.used)} <em>/ ${formatUsd(included.limit ?? otherQuota.packageTotalCents)}</em>`),
       overviewKv("第三方模型 API 等效", formatUsd(otherCost.equivalentCostCents)),
@@ -1052,10 +1089,10 @@ function overviewCursor(d) {
       otherInsight && overviewKv("耗尽预测", escapeHtml(forecastText(otherInsight))),
     ], overviewCostParts(otherCost) + overviewNotes(d.onDemand?.enabled ? `按需已用 ${formatUsd(d.onDemand.usedCents)}${d.onDemand.limitCents != null ? ` · 上限 ${formatUsd(d.onDemand.limitCents)}` : ""}` : "")) : "",
   ].join("");
-  const reset = formatQuotaReset(d.billingCycleEnd);
+  const reset = formatQuotaReset(models?.resetsAt ?? (shared ? null : d.billingCycleEnd));
   return {
-    source: "cursor", name: "Cursor", sub: [d.planName, reset || "账单周期"].filter(Boolean).join(" · "),
-    chips: overviewStatusChips(d.sourceStatus?.cursor),
+    source: "cursor", name: "Cursor", sub: [d.planName, reset || (shared ? "周重置时间未知" : "账单周期")].filter(Boolean).join(" · "),
+    chips: overviewStatusChips(d.sourceStatus?.cursor, d.usageStatus?.error ? [overviewChip("账单滞后", "warning", d.usageStatus.error)] : []),
     metric: overviewTokens(d.tokens?.today?.total),
     body: windows.map(overviewWindowHtml).join(""), detail,
   };
@@ -1196,6 +1233,36 @@ function overviewDevin(d) {
   };
 }
 
+function overviewKimi(d) {
+  const kimi = d.kimi;
+  if (!kimi) return null;
+  const subscription = kimi.subscription || {};
+  const windows = (kimi.quota?.windows || []).map((w) => ({
+    label: w.name, used: w.usedPercent, remaining: w.percentRemaining,
+    state: w.expired ? "expired" : null,
+    sub: w.expired ? "已重置 · 等待新采样" : formatQuotaReset(w.resetsAt) || "重置时间未知",
+    insight: overviewInsight(d, w.id),
+  }));
+  const error = subscription.error || kimi.scanErrors?.[0];
+  const chips = overviewStatusChips(d.sourceStatus?.kimi?.ok === false ? d.sourceStatus.kimi : { cached: subscription.cached },
+    error ? [overviewChip("异常", "danger", error)] : []);
+  const detail = overviewGroup("", [
+    overviewKv("今日 Token", `${formatTokens(kimi.tokens?.today?.total)} <em>· ${formatInteger(kimi.requests?.today)} 次</em>`),
+    overviewKv("近 30 天 Token", formatTokens(kimi.tokens?.month?.total)),
+    overviewKv("近 30 天 API 等值估算", kimi.costs?.month?.pricedEvents > 0 ? formatUsd(kimi.costs.month.equivalentCostCents) : "未计价"),
+  ], overviewNotes(
+    "额度来自 Kimi 官方服务端，包含整个账号；Token 仅统计本机有用量证据的请求。K3.1 Pro、K3、K2.7 Code、K2.6 及已核实的高速型号按官方 API 原价等值估算，合计仅含已计价请求；K2.8 Preview 或未知费率保持未计价。实际账单与美元额度容量未知，不按模型等值反推订阅扣减。",
+    `${subscription.sampledAt ? `额度采样 ${formatDateTime(subscription.sampledAt)}${subscription.cached ? " · 缓存" : ""}` : "额度待同步"} · 计价覆盖 ${formatPct(kimi.costs?.month?.coveragePercent ?? 100)}`,
+    error,
+  ));
+  return {
+    source: "kimi", name: "Kimi Code", sub: `${kimi.planName || "Kimi Code"} · 账户订阅额度`, chips,
+    metric: overviewTokens(kimi.tokens?.today?.total),
+    body: windows.length ? windows.map(overviewWindowHtml).join("") : `<p class="ov-empty">额度待同步</p>`,
+    detail,
+  };
+}
+
 function overviewDeepseek(d) {
   const deepseek = d.deepseek;
   if (!deepseek) return null;
@@ -1322,7 +1389,7 @@ function overviewRecentHtml(d) {
 function renderOverview(d) {
   renderVerification(d?.verification);
   if (!d) return;
-  const items = [overviewCursor(d), overviewCodex(d), overviewClaude(d), overviewDevin(d), overviewDeepseek(d)];
+  const items = [overviewCursor(d), overviewCodex(d), overviewClaude(d), overviewDevin(d), overviewKimi(d), overviewDeepseek(d)];
   const missing = OVERVIEW_SOURCES.filter((_source, index) => !items[index]);
   const html = `${overviewHeroHtml(d)}
     <h3 class="ov-label ov-label-quota">额度与余额<small>点击卡片查看明细</small></h3>
@@ -1980,8 +2047,12 @@ function liveQuotaPoints(d) {
     ? d.codex.quota.windows
     : [d.codex?.quota?.primary, d.codex?.quota?.secondary].filter(Boolean);
   return [
-    d.cursorModels && { source: "cursor", pool: "cursor-models", timestamp: at, usedPercent: d.cursorModels.percentUsed, resetsAt: d.billingCycleEnd, startsAt: d.billingCycleStart },
-    d.otherModels && { source: "cursor", pool: "other-models", timestamp: at, usedPercent: d.otherModels.percentUsed, resetsAt: d.billingCycleEnd, startsAt: d.billingCycleStart },
+    d.cursorModels && { source: "cursor", pool: d.cursorModels.samplePool || d.cursorModels.quotaPool || "cursor-models", timestamp: d.cursorModels.sampledAt ?? at,
+      windowMinutes: d.cursorModels.windowMinutes, usedPercent: d.cursorModels.officialPercentUsed ?? d.cursorModels.percentUsed,
+      resetsAt: d.cursorModels.resetsAt ?? (d.subscriptionKind === "x-subscription" ? null : d.billingCycleEnd),
+      startsAt: d.cursorModels.startsEstimated ? null : d.cursorModels.startsAt ?? (d.subscriptionKind === "x-subscription" ? null : d.billingCycleStart) },
+    d.otherModels && { source: "cursor", pool: d.otherModels.samplePool || "other-models", timestamp: d.otherModels.sampledAt ?? at,
+      usedPercent: d.otherModels.percentUsed, resetsAt: d.otherModels.resetsAt ?? d.billingCycleEnd, startsAt: d.otherModels.startsAt ?? d.billingCycleStart },
     ...windows.map((window) => ({
       source: "codex",
       pool: `${window.slot || "window"}-${window.windowMinutes}`,
@@ -2000,6 +2071,10 @@ function liveQuotaPoints(d) {
     })),
     ...(d.devin?.subscription?.cached ? [] : d.devin?.quota?.windows || []).filter(w => !w.expired).map(w => ({
       source: "devin", pool: w.pool, timestamp: w.sampledAt, usedPercent: w.usedPercent,
+      windowMinutes: w.windowMinutes, resetsAt: w.resetsAt, startsAt: w.startsAt,
+    })),
+    ...(d.kimi?.subscription?.cached ? [] : d.kimi?.quota?.windows || []).filter(w => !w.expired).map(w => ({
+      source: "kimi", pool: w.pool, timestamp: w.sampledAt, usedPercent: w.usedPercent,
       windowMinutes: w.windowMinutes, resetsAt: w.resetsAt, startsAt: w.startsAt,
     })),
   ].filter(Boolean);
@@ -2152,6 +2227,7 @@ function renderEvents() {
   $("eventList").innerHTML = page.events.length
     ? page.events.map((event) => {
       const speed = speedLabel(event);
+      const speedEvidence = { 'user-confirmed': '速度由用户确认', 'local-request-observed': '请求发生时采样的本地模型参数', response: '服务端返回的速度证据' }[event.tierSource] || speed.text;
       const model = window.ModelDisplay.format(event);
       const date = new Date(event.timestamp);
       const key = Number.isFinite(date.getTime()) ? date.toDateString() : "";
@@ -2163,12 +2239,16 @@ function renderEvents() {
         ? `${formatRequestUsd(event, event.equivalentCostLowCents)}–${formatRequestUsd(event, event.equivalentCostHighCents)}`
         : formatRequestUsd(event, eventCostCents(event));
       const tokens = MODEL_PARTS.map((part) => `<span class="${part.className}"><i></i>${part.label} <b>${formatTokens(event[part.field])}</b></span>`).join("");
-      const billing = event.billingAmount != null ? `<div class="ev-billing">${event.billingKind === "estimated" ? "估算" : "官方实收"} ${formatBalance(event.billingAmount, event.billingCurrency)}${event.billingBasis ? ` · 官方价格 ${escapeHtml(event.billingBasis.priceDate)} · ${event.billingBasis.period === "peak" ? "高峰" : event.billingBasis.period === "offpeak" ? "空闲" : "节假日未知，费用范围"}` : ""}${event.fxRate != null ? ` · 1 CNY = ${escapeHtml(event.fxRate)} USD · 汇率 ${escapeHtml(event.fxDate)} (${escapeHtml(event.fxSource)})${event.fxDate !== event.billingDate ? " · 最近已发布工作日" : ""}` : " · 美元汇率待获取"}</div>` : "";
+      const portalBilling = event.billingBasis?.source === "cursor-dashboard-v2";
+      const usageLabel = { included: "订阅内 Included", on_demand: "额外用量", credits: "credits 用量" }[event.billingBasis?.usageType] || "计费类型未知";
+      const billing = event.billingAmount != null ? portalBilling
+        ? `<div class="ev-billing">官方计费 ${formatBalance(event.billingAmount, event.billingCurrency)} · ${usageLabel}</div>`
+        : `<div class="ev-billing">${event.billingKind === "estimated" ? "估算" : "官方实收"} ${formatBalance(event.billingAmount, event.billingCurrency)}${event.billingBasis ? ` · 官方价格 ${escapeHtml(event.billingBasis.priceDate)} · ${event.billingBasis.period === "peak" ? "高峰" : event.billingBasis.period === "offpeak" ? "空闲" : "节假日未知，费用范围"}` : ""}${event.fxRate != null ? ` · 1 CNY = ${escapeHtml(event.fxRate)} USD · 汇率 ${escapeHtml(event.fxDate)} (${escapeHtml(event.fxSource)})${event.fxDate !== event.billingDate ? " · 最近已发布工作日" : ""}` : " · 美元汇率待获取"}</div>` : "";
       return `${header}<article class="ev-row">
         ${modelLogoHtml(event.model)}
         <div class="ev-main">
           <div class="ev-title"><b title="${escapeHtml(model)}">${escapeHtml(model)}</b>
-            <div class="ev-meta"><span>${time}</span><span>${sourceName(event.source)}</span>${daily ? `<span>官方日汇总 · ${formatInteger(event.count)} 次请求</span>` : ""}<span class="speed-pill ${speed.className}">${speed.text}</span></div>
+            <div class="ev-meta"><span>${time}</span><span>${sourceName(event.source)}</span>${daily ? `<span>官方日汇总 · ${formatInteger(event.count)} 次请求</span>` : ""}<span class="speed-pill ${speed.className}" title="${escapeHtml(speedEvidence)}">${speed.text}</span></div>
           </div>
           <div class="ev-cost"><b>${escapeHtml(cost)}</b><small>${event.billingKind === "estimated" ? "估算 · " : ""}美元等效</small></div>
           <div class="ev-comp">${compositionBarHtml(event)}<div class="ev-tokens">${tokens}</div>${billing}</div>
@@ -2217,7 +2297,7 @@ function renderPricing() {
   $("pricingSubtitle").textContent = catalog.snapshot
     ? `${catalog.snapshot.status === "remote" || catalog.snapshot.status === "official" ? "官方" : "内置"}价目 · ${catalog.snapshot.modelCount} 个模型`
     : "按模型与 Fast / 非 Fast 分档";
-  $("pricingNote").textContent = `${catalog.snapshot?.note || "价格单位为每百万 Token 美元。"}${["all", "devin"].includes(settings.pricingSource) ? " Devin 显示模型原价等值，SWE-2 写缓存按输入价估算；免费活动与额度扣费以服务端实际数据为准。" : ""}`;
+  $("pricingNote").textContent = `${["all", "kimi"].includes(settings.pricingSource) ? "Kimi 官方 API 原价等值（美元 / 百万 Token，2026-10-24 核验）：K3.1 Pro / Highspeed 来自中文官网最新价格组件；K3、K2.7 Code / HighSpeed、K2.6 来自开放平台完整价格表。不套用订阅额度倍率。K3 写缓存 5min / 1h 分开计费，TTL 未知或对应费率未知时不计价；K3.1 的 1h 写缓存价未确认。K2.8 Preview 尚未查到独立官方 Token 标价，保持未计价。非订阅实收。 " : ""}${catalog.snapshot?.note || "价格单位为每百万 Token 美元。"}${["all", "devin"].includes(settings.pricingSource) ? " Devin 显示模型原价等值，SWE-2 写缓存按输入价估算；免费活动与额度扣费以服务端实际数据为准。" : ""}`;
   // Consecutive tiers of the same source + model share one card; catalog order is preserved.
   const groups = [];
   for (const row of catalog.rows || []) {
@@ -2234,7 +2314,7 @@ function renderPricing() {
         <header>${modelLogoHtml(group.model)}<b>${escapeHtml(window.ModelDisplay.format(group.model, { precision: "coarse" }))}</b><small>${sourceName(group.source)}</small></header>
         ${group.rows.map((row) => `<div class="pr-tier pr-cols" role="group" aria-label="${escapeHtml(`${row.speedLabel} · ${row.contextLabel}：输入 ${formatRate(row.input)}，输出 ${formatRate(row.output)}，写缓存 ${formatRate(row.cacheWrite)}，读缓存 ${formatRate(row.cacheRead)}`)}">
           <span class="pr-tier-name"><span class="speed-pill ${row.speed === "fast" ? "fast" : "normal"}">${escapeHtml(row.speedLabel)}</span><small>${escapeHtml(row.contextLabel)}</small></span>
-          ${rate(row.input)}${rate(row.output)}${rate(row.cacheWrite)}${rate(row.cacheRead)}
+          ${rate(row.input)}${rate(row.output)}<span class="pr-cache-rate">${rate(row.cacheWrite)}${row.cacheWrite1h != null ? `<small>1h ${formatRate(row.cacheWrite1h)}</small>` : ""}</span>${rate(row.cacheRead)}
         </div>`).join("")}
       </article>`).join("")}`
     : `<div class="empty-state">这份价目表里没有可展示的档位</div>`;
@@ -2274,6 +2354,7 @@ function setActiveTab(tab, persist = false) {
 
 function renderStatus() {
   const d = snapshot.data;
+  const syncing = Boolean(snapshot.loading || snapshot.refreshing);
   $("bootstrapState").hidden = Boolean(d);
   if (!d) {
     $("bootstrapState").innerHTML = snapshot.loading
@@ -2283,15 +2364,15 @@ function renderStatus() {
     $("planLine").textContent = snapshot.loading ? "正在读取本机用量" : "等待可用数据";
   }
   const dot = $("liveDot");
-  $("refreshBtn").classList.toggle("spinning", Boolean(snapshot.loading));
-  $("refreshBtn").disabled = Boolean(snapshot.loading);
-  $("priceBtn").disabled = Boolean(snapshot.loading);
-  $("orbRefreshBtn").disabled = Boolean(snapshot.loading);
-  $("orbRefreshBtn").classList.toggle("spinning", Boolean(snapshot.loading));
-  if (snapshot.loading) {
+  $("refreshBtn").classList.toggle("spinning", syncing);
+  $("refreshBtn").disabled = syncing;
+  $("priceBtn").disabled = syncing;
+  $("orbRefreshBtn").disabled = syncing;
+  $("orbRefreshBtn").classList.toggle("spinning", syncing);
+  if (syncing) {
     dot.className = "live-dot syncing";
-    $("statusText").textContent = d ? "正在同步最新用量…" : "正在连接 Cursor 用量接口…";
-    $("syncCountdown").textContent = "";
+    $("statusText").textContent = d ? snapshot.cached ? "已显示本地缓存 · 后台同步中…" : "正在同步最新用量…" : "正在读取本机用量…";
+    $("syncCountdown").textContent = d ? timeAgo(d.fetchedAt) : "";
     return;
   }
   if (!snapshot.ok) {
@@ -2304,10 +2385,10 @@ function renderStatus() {
   const cursorState = d?.sourceStatus?.cursor;
   const codexState = d?.sourceStatus?.codex;
   const claudeState = d?.sourceStatus?.claude;
-  if (cursorState?.ok === false || codexState?.ok === false || d?.sourceStatus?.devin?.ok === false) dot.className = "live-dot warning";
+  if (cursorState?.ok === false || codexState?.ok === false || d?.sourceStatus?.devin?.ok === false || d?.sourceStatus?.kimi?.ok === false) dot.className = "live-dot warning";
   const cursorText = cursorState?.ok ? "Cursor 云端" : cursorState?.cached ? "Cursor 本地缓存" : null;
   const localText = [codexState?.ok && "Codex", claudeState?.ok && "Claude Code", d?.deepseek && "DeepSeek Harness"].filter(Boolean).join(" / ");
-  const sourceText = [cursorText, localText && `${localText} 本机`, d?.devin && `Devin${d.devin.subscription?.cached ? " 缓存" : ""}`].filter(Boolean).join(" + ") || "本地缓存";
+  const sourceText = [cursorText, localText && `${localText} 本机`, d?.kimi && `Kimi Code${d.kimi.subscription?.cached ? " 缓存" : ""}`, d?.devin && `Devin${d.devin.subscription?.cached ? " 缓存" : ""}`].filter(Boolean).join(" + ") || "本地缓存";
   $("statusText").textContent = `${sourceText} · ${timeAgo(d?.fetchedAt)}`;
   const seconds = Math.max(0, Math.ceil(((d?.fetchedAt || Date.now()) + Number(settings.intervalMs || 30_000) - Date.now()) / 1000));
   $("syncCountdown").textContent = seconds > 0 ? `${seconds}s 后刷新` : "等待同步";
@@ -2315,12 +2396,12 @@ function renderStatus() {
 
 function renderSourceHealth() {
   const status = snapshot.data?.sourceStatus || {};
-  $("sourceHealth").innerHTML = `<b>数据来源</b>${["cursor", "codex", "claude", "deepseek", "devin"].map((source) => {
+  $("sourceHealth").innerHTML = `<b>数据来源</b>${["cursor", "codex", "claude", "deepseek", "devin", "kimi"].map((source) => {
     const state = status[source];
-    const label = source === "devin" ? "Devin 订阅 / 本机" : source === "cursor" ? "Cursor 云端" : `${sourceName(source)} 本机`;
+    const label = source === "kimi" ? "Kimi Code 订阅 / 本机" : source === "devin" ? "Devin 订阅 / 本机" : source === "cursor" ? "Cursor 云端" : `${sourceName(source)} 本机`;
     const healthy = snapshot.ok && state?.ok;
     const text = snapshot.loading ? "同步中" : state?.cached ? "使用缓存" : healthy ? "已同步" : "暂不可用";
-    return `<div><span>${label}</span><strong class="${healthy ? "healthy" : "warning"}">${text}</strong>${["deepseek", "devin"].includes(source) && state?.error ? `<small>${escapeHtml(state.error)}</small>` : ""}</div>`;
+    return `<div><span>${label}</span><strong class="${healthy ? "healthy" : "warning"}">${text}</strong>${["deepseek", "devin", "kimi"].includes(source) && state?.error ? `<small>${escapeHtml(state.error)}</small>` : ""}</div>`;
   }).join("")}<small>${snapshot.data?.fetchedAt ? `最近采集 ${escapeHtml(formatDateTime(snapshot.data.fetchedAt))}` : "等待首次采集"} · 历史 ${formatInteger(snapshot.data?.persistence?.count || 0)} 条<br>缓存可能滞后；同步失败不会删除已保存的历史。可点顶栏刷新重试。</small>`;
 }
 
@@ -2363,14 +2444,15 @@ function render() {
   renderOrb(d);
   if (!d) return;
   if (d.modelUsage?.key === settings.modelRange && modelUsage?.key !== settings.modelRange) modelUsage = d.modelUsage;
-  const sourceCount = [d.cursorModels, d.codex, d.claude, d.deepseek, d.devin].filter(Boolean).length;
-  $("planBadge").textContent = sourceCount > 1 ? `${sourceCount} 源` : d.codex ? "Codex" : d.claude ? "Claude Code" : d.deepseek ? "DeepSeek" : d.devin ? "Devin" : d.planName || "Cursor";
+  const sourceCount = [d.cursorModels, d.codex, d.claude, d.deepseek, d.devin, d.kimi].filter(Boolean).length;
+  $("planBadge").textContent = sourceCount > 1 ? `${sourceCount} 源` : d.codex ? "Codex" : d.claude ? "Claude Code" : d.deepseek ? "DeepSeek" : d.kimi ? "Kimi Code" : d.devin ? "Devin" : d.planName || "Cursor";
   const accountParts = [];
   if (d.email) accountParts.push(displayEmail(d.email));
   if (d.cursorModels) accountParts.push(`Cursor ${d.planName || ""}`.trim());
   if (d.codex) accountParts.push(`Codex ${d.codex.planName || ""}`.trim());
   if (d.claude) accountParts.push("Claude Code");
   if (d.deepseek) accountParts.push("DeepSeek Harness");
+  if (d.kimi) accountParts.push(`Kimi Code ${d.kimi.planName}`);
   if (d.devin) accountParts.push(`Devin ${d.devin.planName}`);
   $("planLine").textContent = accountParts.join(" · ") || "本机用量历史";
   $("priceBtn").title = d.pricing?.fetchedAt
@@ -2891,6 +2973,7 @@ $("opacity").addEventListener("input", (event) => {
 $("opacity").addEventListener("change", () => window.widget.saveSettings({ opacity: settings.opacity }));
 
 window.widget.onSnapshot((next) => {
+  snapshotPushed = true;
   recordLiquidSnapshot(next, true);
   snapshot = next;
   if (next.loading) {
@@ -2965,10 +3048,10 @@ setInterval(() => {
 }, 1000);
 Promise.all([window.widget.getSettings(), window.widget.getSnapshot(), window.widget.getWindowState()]).then(([savedSettings, initialSnapshot, initialWindowState]) => {
   settings = { ...settings, ...savedSettings };
-  recordLiquidSnapshot(initialSnapshot, false);
-  snapshot = initialSnapshot;
-  modelUsage = initialSnapshot.data?.modelUsage || null;
-  quotaTimeline = initialSnapshot.data?.quotaTimeline || null;
+  if (!snapshotPushed) snapshot = initialSnapshot;
+  recordLiquidSnapshot(snapshot, false);
+  modelUsage = snapshot.data?.modelUsage || null;
+  quotaTimeline = snapshot.data?.quotaTimeline || null;
   windowState = { ...windowState, ...initialWindowState };
   if ($("eventSearch")) $("eventSearch").value = eventQueryDraft;
   render();

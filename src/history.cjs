@@ -44,11 +44,13 @@ function eventFromRow(row) {
   return {
     source: row.source,
     eventKey: row.event_key,
+    accountKey: row.account_key || null,
     timestamp: Number(row.timestamp),
     model: row.model,
     effort: row.effort,
     fast: row.fast === 1,
     fastKnown: row.fast != null,
+    tierSource: row.tier_source || null,
     pool: row.pool,
     input: Number(row.input_tokens) || 0,
     output: Number(row.output_tokens) || 0,
@@ -147,6 +149,24 @@ class UsageHistory {
         value TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS cursor_local_turns (
+        account_key TEXT NOT NULL, turn_key TEXT NOT NULL, composer_key TEXT NOT NULL,
+        timestamp INTEGER NOT NULL, model TEXT NOT NULL, fast INTEGER NOT NULL,
+        effort TEXT, context TEXT, observed_at INTEGER NOT NULL,
+        PRIMARY KEY (account_key,turn_key)
+      );
+      CREATE TABLE IF NOT EXISTS cursor_local_calls (
+        account_key TEXT NOT NULL, call_key TEXT NOT NULL, turn_key TEXT NOT NULL,
+        timestamp INTEGER NOT NULL, PRIMARY KEY (account_key,call_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_cursor_local_calls_time ON cursor_local_calls(account_key,timestamp);
+      CREATE TABLE IF NOT EXISTS cursor_local_call_intervals (
+        account_key TEXT NOT NULL, call_key TEXT NOT NULL, turn_key TEXT NOT NULL,
+        start_timestamp INTEGER NOT NULL, end_timestamp INTEGER NOT NULL,
+        PRIMARY KEY (account_key,call_key,start_timestamp)
+      );
+      CREATE INDEX IF NOT EXISTS idx_cursor_local_intervals_time
+        ON cursor_local_call_intervals(account_key,start_timestamp,end_timestamp);
       CREATE TABLE IF NOT EXISTS pricing_snapshots (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         fetched_at INTEGER NOT NULL,
@@ -176,8 +196,8 @@ class UsageHistory {
         equivalent_cost_high_cents, quota_equivalent_cost_cents,
         quota_equivalent_cost_low_cents, quota_equivalent_cost_high_cents,
         pricing_snapshot_id, pricing_status, request_count, cache_write_1h_tokens,
-        billing_currency, billing_amount, billing_date, fx_rate, fx_date, fx_source, billing_kind, billing_basis
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        billing_currency, billing_amount, billing_date, fx_rate, fx_date, fx_source, billing_kind, billing_basis, account_key
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(source, event_key) DO UPDATE SET
         timestamp = CASE
           WHEN excluded.source = 'codex' THEN MIN(usage_events.timestamp, excluded.timestamp)
@@ -238,7 +258,8 @@ class UsageHistory {
         fx_date = COALESCE(usage_events.fx_date, excluded.fx_date),
         fx_source = COALESCE(usage_events.fx_source, excluded.fx_source),
         billing_kind = COALESCE(usage_events.billing_kind, excluded.billing_kind),
-        billing_basis = COALESCE(usage_events.billing_basis, excluded.billing_basis)
+        billing_basis = COALESCE(usage_events.billing_basis, excluded.billing_basis),
+        account_key = COALESCE(usage_events.account_key, excluded.account_key)
     `);
     this.insertQuota = this.db.prepare(`
       INSERT INTO quota_samples (source, pool, bucket, timestamp, used_percent, window_minutes, resets_at, starts_at, plan_type)
@@ -255,7 +276,7 @@ class UsageHistory {
     this.cursorEventProgress = this.db.prepare(`
       SELECT input_tokens + output_tokens + cache_read_tokens + cache_write_tokens AS total_tokens,
              COALESCE(cost_cents, equivalent_cost_cents, 0) AS total_cost,
-             pricing_status
+             pricing_status, account_key
       FROM usage_events WHERE source = 'cursor' AND event_key = ?
     `);
     this.deleteCursorEvent = this.db.prepare("DELETE FROM usage_events WHERE source = 'cursor' AND event_key = ?");
@@ -284,6 +305,7 @@ class UsageHistory {
   ensureUsageColumns() {
     const existing = new Set(this.db.prepare("PRAGMA table_info(usage_events)").all().map((row) => row.name));
     const columns = {
+      account_key: "TEXT",
       input_cost_cents: "REAL",
       billing_currency: "TEXT",
       billing_amount: "TEXT",
@@ -471,6 +493,10 @@ class UsageHistory {
         if (String(event.source) === "cursor") {
           const existing = this.cursorEventProgress.get(String(event.eventKey));
           if (existing) {
+            if (!existing.account_key && event.accountKey) {
+              this.db.prepare("UPDATE usage_events SET account_key = ? WHERE source = 'cursor' AND event_key = ?")
+                .run(event.accountKey, event.eventKey);
+            }
             const incomingTokens = finite(event.input) + finite(event.output) + finite(event.cacheRead) + finite(event.cacheWrite);
             const incomingCost = finite(event.costCents ?? event.equivalentCostCents);
             const hasMoreProgress = incomingTokens > finite(existing.total_tokens)
@@ -518,7 +544,8 @@ class UsageHistory {
           event.fxDate || null,
           event.fxSource || null,
           event.billingKind || (event.billingAmount != null ? 'official' : null),
-          event.billingBasis ? JSON.stringify(event.billingBasis) : null
+          event.billingBasis ? JSON.stringify(event.billingBasis) : null,
+          event.accountKey || null
         );
         count += 1;
       }
@@ -554,6 +581,34 @@ class UsageHistory {
       this.saveCache(version,{at:Date.now(),backupPath,model,updated});this.db.exec("COMMIT");
     } catch(e) {this.db.exec("ROLLBACK");throw e;}
     return { updated, backupPath };
+  }
+
+  applyCursorTierEvidence(accountKey, corrections) {
+    const { priceEvent } = require('./pricing.cjs');
+    const columns = ['input_cost_cents','cache_read_cost_cents','cache_write_cost_cents','cache_cost_cents',
+      'output_cost_cents','equivalent_cost_cents','equivalent_cost_low_cents','equivalent_cost_high_cents','pricing_status'];
+    const keys = ['inputCostCents','cacheReadCostCents','cacheWriteCostCents','cacheCostCents',
+      'outputCostCents','equivalentCostCents','equivalentCostLowCents','equivalentCostHighCents','pricingStatus'];
+    const update = this.db.prepare(`UPDATE usage_events SET fast=?,tier_source=?,effort=COALESCE(?,effort),
+      ${columns.map(c=>`${c}=?`).join(',')} WHERE source='cursor' AND event_key=? AND account_key=? AND fast IS NULL`);
+    let count = 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { eventKey, evidence } of corrections || []) {
+        if (!eventKey?.startsWith('cursor:v3:') || !['user-confirmed','local-request-observed'].includes(evidence?.tierSource)
+          || evidence.fastKnown !== true || typeof evidence.fast !== 'boolean') continue;
+        const event = this.getEvent('cursor', eventKey);
+        if (!accountKey || !event || event.accountKey !== accountKey || event.fastKnown) continue;
+        const snapshot = this.pricingSnapshot(event.pricingSnapshotId);
+        if (!snapshot) throw new Error('Cursor 原价格快照缺失，未修改历史');
+        const priced = priceEvent({ ...event, ...evidence }, snapshot);
+        if (priced.equivalentCostCents == null) throw new Error('Cursor 原价格快照无法计价，未修改历史');
+        count += Number(update.run(evidence.fast ? 1 : 0, evidence.tierSource,
+          evidence.effort || null, ...keys.map(k=>priced[k] ?? null), eventKey, accountKey).changes);
+      }
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    return count;
   }
 
   getEvents({ sources, start = 0, end = Date.now() + 60_000, copy = true } = {}) {
@@ -917,7 +972,8 @@ class UsageHistory {
     }
     const timestamp = Math.trunc(Number(sample.timestamp));
     // Keep reset boundaries even when both observations fall in one five-minute bucket.
-    const bucket = ["codex", "claude", "devin"].includes(sample.source) ? timestamp : Math.floor(timestamp / 300_000) * 300_000;
+    const bucket = ["codex", "claude", "devin", "kimi"].includes(sample.source)
+      || (sample.source === "cursor" && sample.pool.includes(":")) ? timestamp : Math.floor(timestamp / 300_000) * 300_000;
     this.insertQuota.run(
       String(sample.source),
       String(sample.pool),

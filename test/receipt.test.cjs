@@ -13,7 +13,7 @@ test("receipt provider mapping covers brands, casing and family aliases with bun
     grok: ["cursor-grok-4.6-high-fast"], openai: ["gpt-6-sol", "o3", "codex-auto-review"],
     gemini: ["gemini-2.5-pro"], gemma: ["gemma-3-27b"], deepseek: ["DeepSeek-V4 pro"],
     qwen: ["qwen3", "qwq-32b"], mistral: ["mistral-large", "codestral", "devstral", "ministral", "pixtral", "magistral"],
-    meta: ["llama-4"], minimax: ["MiniMax-M2"], moonshot: ["kimi-k2-instruct", "moonshot-v1"],
+    meta: ["llama-4"], minimax: ["MiniMax-M2"], moonshot: ["moonshot-v1"], kimi: ["kimi-k2-instruct", "kimi-for-coding", "k3", "k3-256k", "k2.8"],
     cursor: ["composer-2.5-fast", "auto", "default", "cursor-auto-high"],
     devin: ["swe-2", "SWE-2-high", "swe-2-max"],
   };

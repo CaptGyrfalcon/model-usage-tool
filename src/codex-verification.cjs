@@ -57,20 +57,34 @@ function queryAccount({ spawnImpl = spawn, command = executable(), timeoutMs = 2
   });
 }
 class Verification {
-  constructor(dir=APP_DIR,query=queryAccount,now=Date.now) {
+  constructor(dir=APP_DIR,query=queryAccount,now=Date.now,identity=null) {
     this.dir=dir; this.query=query; this.pending=null; this.now=now; this.lastPollStartedAt=null;
+    this.identity=identity;
     this.statePath=path.join(dir,"codex-verification-state.json");
     this.logPath=path.join(dir,"codex-verification.jsonl");
     try {this.state=JSON.parse(fs.readFileSync(this.statePath,"utf8"));} catch {this.state={};}
+    this.ensureAccount();
+  }
+  ensureAccount() {
+    if (!this.identity) return;
+    const key=this.identity();
+    if (key && this.state.accountKey===key) return;
+    delete this.state.lastSuccess; delete this.state.lastAttempt;
+    this.state.accountKey=key; this.lastPollStartedAt=null;
   }
   save() {fs.mkdirSync(this.dir,{recursive:true});const temp=this.statePath+".tmp";fs.writeFileSync(temp,JSON.stringify(this.state));fs.renameSync(temp,this.statePath);}
   append(r) {fs.mkdirSync(this.dir,{recursive:true});fs.appendFileSync(this.logPath,JSON.stringify(r)+"\n");}
-  status() {return {...this.state,logPath:this.logPath,intervalMs:POLL_INTERVAL_MS,backgroundPolling:true,accountingVersion:accounting.VERSION};}
+  status() {this.ensureAccount();return {...this.state,logPath:this.logPath,intervalMs:POLL_INTERVAL_MS,backgroundPolling:true,accountingVersion:accounting.VERSION};}
   async sample(trigger="manual") {
+    this.ensureAccount();
     if (this.pending) return this.pending;
+    const accountKey=this.state.accountKey;
     this.lastPollStartedAt=this.now();
     this.pending=(async()=>{
-      const record=await this.query();record.experimentId=this.state.active?.id || null;
+      const record=await this.query();
+      this.ensureAccount();
+      if(this.identity && (!accountKey || this.state.accountKey!==accountKey)) return this.status();
+      record.experimentId=this.state.active?.id || null;
       record.trigger=trigger;record.pollIntervalMs=POLL_INTERVAL_MS;
       record.previousSuccessfulResponseAt=this.state.lastSuccess?.responseReceivedAt ?? null;
       record.accountingVersion=accounting.VERSION;this.append({type:"sample",...record});
@@ -81,6 +95,7 @@ class Verification {
     return this.pending;
   }
   async tick() {
+    this.ensureAccount();
     // Start-to-start cadence; never overlap or replay missed ticks after sleep.
     if(this.lastPollStartedAt==null || this.now()-this.lastPollStartedAt>=POLL_INTERVAL_MS)await this.sample("periodic");
     return this.status();
@@ -126,6 +141,7 @@ class Verification {
       note:"保留两侧120秒用量；整数余额、非实时结算。检查模型混用、未知Fast、跨重置和未完请求；不要把缓存快照混入独立查询。"};
   }
   displayRate(now=Date.now()) {
+    this.ensureAccount();
     const r=this.state.lastSuccess;
     if(!r || now-r.responseReceivedAt>120000)return null;
     const s=r.snapshots.find(s=>s.limitId==="codex");if(!s)return null;
@@ -136,5 +152,6 @@ class Verification {
   }
 }
 let singleton;
-function getVerification(){return singleton ||= new Verification();}
+function getVerification(){return singleton ||= new Verification(APP_DIR,queryAccount,Date.now,
+  () => require('./snapshot-cache.cjs').credentialFile(path.join(require('./codex.cjs').codexHomePath(),'auth.json')));}
 module.exports={queryAccount,cleanSnapshot,Verification,getVerification};

@@ -85,7 +85,7 @@ function draw(data, logos) {
   let y = 858;
   for (const group of groups) {
     y += 74;
-    icon({ codex: "openai", claude: "anthropic", deepseek: "deepseek", devin: "devin" }[group.source] || "cursor", left, y - 35, 43);
+    icon({ codex: "openai", claude: "anthropic", deepseek: "deepseek", devin: "devin", kimi: "kimi" }[group.source] || "cursor", left, y - 35, 43);
     text({ codex: "CODEX", claude: "CLAUDE CODE" }[group.source] || group.source.toUpperCase(), left + 65, y, 38, true);
     const priced = group.rows.some((r) => r.costCents != null);
     const partial = group.rows.some((r) => r.unpriced > 0);

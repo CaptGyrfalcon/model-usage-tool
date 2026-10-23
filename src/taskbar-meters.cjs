@@ -16,7 +16,7 @@ function percent(pool, now) {
 
 function remainingCents(pool) {
   if (!pool) return null;
-  const estimate = pool.quotaEstimate || {};
+  const estimate = pool.equivalentQuota || pool.quotaEstimate || {};
   const leftover = finite(estimate.inferredRemainingCents);
   if (leftover != null) return Math.max(0, leftover);
   const remaining = finite(pool.percentRemaining);
@@ -55,6 +55,7 @@ function meter(label, pool, now, cycle = {}) {
     label,
     value,
     remainingCents: value == null ? null : remainingCents(pool),
+    ...(pool?.equivalentQuota ? { amountEstimated: true } : {}),
     pace: value == null ? null : paceRemaining(cycleStart(pool, cycle.startAt, cycle.typicalMs, cycle.resetsAt), cycle.resetsAt ?? pool?.resetsAt, now),
   };
 }
@@ -65,14 +66,22 @@ function meterRows(snapshot, now = Date.now()) {
   const windows = quota?.windows?.length ? quota.windows : [quota?.primary, quota?.secondary].filter(Boolean);
   const week = windows.find(w => w.windowMinutes === 10080);
   const short = quota?.shortLimit === 'absent' ? null : windows.find(w => w.windowMinutes === 300);
-  const cursorCycle = { startAt: data?.billingCycleStart, resetsAt: data?.billingCycleEnd, typicalMs: 30 * 86_400_000 };
+  const shared = data?.subscriptionKind === 'x-subscription';
+  const cursorDisplayPool = shared && data?.cursorModels ? { ...data.cursorModels,
+    equivalentQuota: data.cursorModels.equivalentQuota || { inferredTotalCents: null, usedCents: null } } : data?.cursorModels;
+  const cursorCycle = { startAt: data?.cursorModels?.startsAt ?? (shared ? null : data?.billingCycleStart),
+    resetsAt: data?.cursorModels?.resetsAt ?? (shared ? null : data?.billingCycleEnd),
+    typicalMs: data?.cursorModels?.windowMinutes ? data.cursorModels.windowMinutes * 60_000 : 30 * 86_400_000 };
+  const otherCycle = { startAt: data?.otherModels?.startsAt ?? data?.billingCycleStart,
+    resetsAt: data?.otherModels?.resetsAt ?? data?.billingCycleEnd, typicalMs: 30 * 86_400_000 };
   return {
-    stale: Boolean(snapshot?.error || data?.sourceStatus?.cursor?.error || data?.sourceStatus?.codex?.error || (data?.devin && data?.sourceStatus?.devin?.error)),
+    stale: Boolean(snapshot?.error || data?.sourceStatus?.cursor?.error || data?.sourceStatus?.codex?.error || (data?.devin && data?.sourceStatus?.devin?.error) || (data?.kimi && data?.sourceStatus?.kimi?.error)),
     sampledAt: quota?.sampledAt,
     rows: [
-      { label: 'Cursor', meters: [meter('模型', data?.cursorModels, now, cursorCycle)] },
-      { label: '三方', meters: [meter('三方', data?.otherModels, now, cursorCycle)] },
+      { label: 'Cursor', meters: [meter(shared ? '共享周' : '模型', cursorDisplayPool, now, cursorCycle)] },
+      ...(data?.subscriptionKind === 'x-subscription' ? [] : [{ label: '三方', meters: [meter('三方', data?.otherModels, now, otherCycle)] }]),
       { label: 'Codex', meters: [meter('周', week, now), ...(short ? [meter('5h', short, now)] : [])] },
+      ...(data?.kimi ? [{ label: 'Kimi', meters: (data.kimi.quota?.windows || []).filter(w => w.windowMinutes === 300 || w.windowMinutes === 10080).map(w => meter(w.windowMinutes === 300 ? '5h' : '周', w, now, { startAt: w.startsAt })) }] : []),
       ...(data?.devin ? [{ label: 'Devin', meters: (data.devin.quota?.windows || []).map(w => meter(w.windowMinutes === 1440 ? '日' : '周', w, now, { startAt: w.startsAt })) }] : []),
     ],
   };

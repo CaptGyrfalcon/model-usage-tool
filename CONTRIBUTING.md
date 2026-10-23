@@ -57,3 +57,8 @@ npm test
 6. 把真实仓库地址补进 `package.json` 的 `repository` / `bugs` / `homepage`。
 7. 加几张界面截图到 README（不要含邮箱、token 或具体金额；可先开隐私模式）。
 8. 给首个提交打 tag，例如 `v1.0.0`。安装包和代码签名可以后补。
+
+
+Kimi Code 接入细节、计费限制及全部渠道验收矩阵见
+[渠道接入指南](docs/channel-integration.md#kimi-code-实现依据2026-10-23)。
+使用 `npm run test:kimi-ui` 检查合成界面；真实账号只做脱敏只读检查。

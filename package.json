@@ -34,7 +34,9 @@
     "preview": "node scripts/preview.cjs",
     "test": "node --test test/*.test.cjs",
     "test:taskbar-native": "node scripts/check-taskbar-native.cjs",
+    "test:kimi-ui": "electron scripts/check-kimi-ui.cjs",
     "test:devin-ui": "electron scripts/check-devin-ui.cjs",
+    "test:cursor-ui": "electron scripts/check-cursor-ui.cjs",
     "build:icon": "node scripts/build-app-icon.cjs",
     "postinstall": "node scripts/ensure-electron.cjs"
   },

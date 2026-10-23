@@ -3,10 +3,11 @@ function rateOf(tier) {
   const rate = tier.short || tier;
   if (rate?.input == null && rate?.output == null) return null;
   return {
-    input: Number(rate.input) || 0,
-    cacheRead: Number(rate.cacheRead) || 0,
-    cacheWrite: Number(rate.cacheWrite) || 0,
-    output: Number(rate.output) || 0,
+    input: rate.input == null ? null : Number(rate.input),
+    cacheRead: rate.cacheRead == null ? null : Number(rate.cacheRead),
+    cacheWrite: rate.cacheWrite == null ? null : Number(rate.cacheWrite),
+    cacheWrite1h: rate.cacheWrite1h == null ? null : Number(rate.cacheWrite1h),
+    output: rate.output == null ? null : Number(rate.output),
   };
 }
 
@@ -28,6 +29,7 @@ function flattenPricingSnapshot(snapshot, { source = "all" } = {}) {
   if (source === "all" || source === "codex") catalogs.push(["codex", bySource.codex || {}]);
   if (source === "all" || source === "claude") catalogs.push(["claude", bySource.claude || {}]);
   if (source === "all" || source === "devin") catalogs.push(["devin", bySource.devin || {}]);
+  if (source === "all" || source === "kimi") catalogs.push(["kimi", bySource.kimi || {}]);
   if (!catalogs.length && snapshot?.models) catalogs.push(["cursor", snapshot.models]);
 
   const rows = [];
@@ -42,7 +44,7 @@ function flattenPricingSnapshot(snapshot, { source = "all" } = {}) {
           source: catalog,
           model: name,
           speed,
-          speedLabel: speed === "fast" ? "Fast" : "非 Fast",
+          speedLabel: model.speedLabel || (speed === "fast" ? "Fast" : "非 Fast"),
           context: "default",
           contextLabel: long ? "默认上下文" : "全部上下文",
           ...rate,

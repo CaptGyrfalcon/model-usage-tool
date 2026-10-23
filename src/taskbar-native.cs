@@ -48,7 +48,7 @@ internal static class NativeTaskbar {
     }
 }
 
-public sealed class QuotaMeter { public string label; public double? value; public double? remainingCents; public double? pace; }
+public sealed class QuotaMeter { public string label; public double? value; public double? remainingCents; public double? pace; public bool amountEstimated; }
 public sealed class QuotaRow { public string label; public QuotaMeter[] meters; }
 public sealed class QuotaData { public bool stale; public double? sampledAt; public QuotaRow[] rows; public bool? secondary; }
 
@@ -170,7 +170,7 @@ internal sealed class MeterControl : Control {
     }
     private static string Money(QuotaMeter meter) {
         if (!meter.remainingCents.HasValue) return "";
-        return "余$" + (Math.Max(0, meter.remainingCents.Value) / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+        return (meter.amountEstimated ? "余≈$" : "余$") + (Math.Max(0, meter.remainingCents.Value) / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
     }
     private static string Value(QuotaMeter meter) {
         string money = Money(meter);
@@ -231,7 +231,7 @@ internal sealed class MeterControl : Control {
         if (data == null || data.rows == null) return;
         var fg = SystemInformation.HighContrast ? SystemColors.ControlText : light ? Color.FromArgb(35,35,35) : Color.FromArgb(242,242,242);
         var track = SystemInformation.HighContrast ? SystemColors.GrayText : light ? Color.FromArgb(210,210,210) : Color.FromArgb(77,77,77);
-        int rowCount = Math.Max(3, Math.Min(4, data.rows.Length));
+        int rowCount = Math.Max(3, Math.Min(5, data.rows.Length));
         float rowHeight = (Height - 4*scale) / rowCount;
         float fontSize = rowCount > 3 ? 9f : 10.5f;
         using (var nameFont = new Font("Segoe UI", fontSize * scale, FontStyle.Bold, GraphicsUnit.Pixel))
@@ -241,7 +241,7 @@ internal sealed class MeterControl : Control {
             var cells = new List<MeterCell>();
             var widths = new Dictionary<int, List<float>>();
             float gap = MeterLayout.ValueGap * scale, moneyMin = MeterLayout.MinMoneyWidth * scale;
-            for (int i = 0; i < Math.Min(4, data.rows.Length); i++) {
+            for (int i = 0; i < Math.Min(5, data.rows.Length); i++) {
                 var row = data.rows[i]; float y = 2*scale + i*rowHeight;
                 g.DrawString(row.label, nameFont, text, new RectangleF(MeterLayout.NameLeft*scale,y,MeterLayout.NameWidth*scale,rowHeight),format);
                 if (row.meters == null || row.meters.Length == 0) continue;

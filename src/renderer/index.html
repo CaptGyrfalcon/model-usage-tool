@@ -61,7 +61,7 @@
           <div class="receipt-controls">
             <label>账单周期 <select id="receiptPeriod"><option value="day">日账单</option><option value="week">周账单</option><option value="month">月账单</option><option value="year">年账单</option></select></label>
             <label>日期 <input id="receiptDate" type="date" aria-label="小票日期"></label>
-            <label>来源 <select id="receiptSource"><option value="all">全部</option><option value="cursor">Cursor</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="deepseek">DeepSeek Harness</option><option value="devin">Devin</option></select></label>
+            <label>来源 <select id="receiptSource"><option value="all">全部</option><option value="cursor">Cursor</option><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="deepseek">DeepSeek Harness</option><option value="devin">Devin</option><option value="kimi">Kimi Code</option></select></label>
             <label>排序 <select id="receiptSort" title="模型顺序：供应商名称 A–Z → 版本从新到旧 → 同代档位从强到弱 → Fast 优先 → 思考强度从高到低"><option value="cost">费用从高到低</option><option value="model">供应商 / 模型顺序</option></select></label>
             <button type="button" id="receiptRefresh">生成小票</button>
             <button type="button" id="receiptSave" disabled>保存 PNG</button>
@@ -95,6 +95,7 @@
             <button type="button" data-source="claude" title="Claude Code" aria-label="Claude Code"><span class="ls-logo" data-brand="claude"></span><span class="ls-name">Claude Code</span></button>
             <button type="button" data-source="deepseek" title="DeepSeek" aria-label="DeepSeek"><span class="ls-logo" data-brand="deepseek"></span><span class="ls-name">DeepSeek</span></button>
             <button type="button" data-source="devin" title="Devin" aria-label="Devin"><span class="ls-logo" data-brand="devin"></span><span class="ls-name">Devin</span></button>
+            <button type="button" data-source="kimi" title="Kimi Code" aria-label="Kimi Code"><span class="ls-logo" data-brand="kimi"></span><span class="ls-name">Kimi Code</span></button>
           </div>
           <div class="md-toolbar">
             <div class="segmented precision-switch" aria-label="模型统计精度">
@@ -155,6 +156,7 @@
             <button type="button" data-source="claude" title="Claude Code" aria-label="Claude Code"><span class="ls-logo" data-brand="claude"></span><span class="ls-name">Claude Code</span></button>
             <button type="button" data-source="deepseek" title="DeepSeek" aria-label="DeepSeek"><span class="ls-logo" data-brand="deepseek"></span><span class="ls-name">DeepSeek</span></button>
             <button type="button" data-source="devin" title="Devin" aria-label="Devin"><span class="ls-logo" data-brand="devin"></span><span class="ls-name">Devin</span></button>
+            <button type="button" data-source="kimi" title="Kimi Code" aria-label="Kimi Code"><span class="ls-logo" data-brand="kimi"></span><span class="ls-name">Kimi Code</span></button>
           </div>
           <div class="vw-toolbar tr-toolbar">
             <div class="segmented trend-range-switch" aria-label="趋势范围">
@@ -256,6 +258,7 @@
             <button type="button" data-event-source="claude" title="Claude Code" aria-label="Claude Code"><span class="ls-logo" data-brand="claude"></span><span class="ls-name">Claude Code</span></button>
             <button type="button" data-event-source="deepseek" title="DeepSeek" aria-label="DeepSeek"><span class="ls-logo" data-brand="deepseek"></span><span class="ls-name">DeepSeek</span></button>
             <button type="button" data-event-source="devin" title="Devin" aria-label="Devin"><span class="ls-logo" data-brand="devin"></span><span class="ls-name">Devin</span></button>
+            <button type="button" data-event-source="kimi" title="Kimi Code" aria-label="Kimi Code"><span class="ls-logo" data-brand="kimi"></span><span class="ls-name">Kimi Code</span></button>
           </div>
           <div class="vw-toolbar ev-toolbar">
             <label class="vw-search">
@@ -286,6 +289,7 @@
             <button type="button" data-pricing-source="codex" title="Codex" aria-label="Codex"><span class="ls-logo" data-brand="codex"></span><span class="ls-name">Codex</span></button>
             <button type="button" data-pricing-source="claude" title="Claude Code" aria-label="Claude Code"><span class="ls-logo" data-brand="claude"></span><span class="ls-name">Claude Code</span></button>
             <button type="button" data-pricing-source="devin" title="Devin" aria-label="Devin"><span class="ls-logo" data-brand="devin"></span><span class="ls-name">Devin</span></button>
+            <button type="button" data-pricing-source="kimi" title="Kimi Code" aria-label="Kimi Code"><span class="ls-logo" data-brand="kimi"></span><span class="ls-name">Kimi Code</span></button>
           </div>
           <div class="vw-toolbar pr-toolbar">
             <label class="vw-select" title="价目表版本">

@@ -115,7 +115,7 @@ internal static class TaskbarNativeChecks {
             Check((NativeTaskbar.GetWindowLong(handle,-20)&8)==0,"Topmost forbidden");
             meter.Size=new Size((int)(MeterLayout.Width*1.5f),(int)(MeterLayout.Height*1.5f));
             meter.SetData(new QuotaData { rows=new[] {
-                new QuotaRow {label="Cursor",meters=new[]{new QuotaMeter {label="模型",value=82.5,remainingCents=114514.4,pace=70}}},
+                new QuotaRow {label="Cursor",meters=new[]{new QuotaMeter {label="模型",value=82.5,remainingCents=114514.4,pace=70,amountEstimated=true}}},
                 new QuotaRow {label="三方",meters=new[]{new QuotaMeter {label="三方",value=12,remainingCents=180,pace=70}}},
                 new QuotaRow {label="Codex",meters=new[]{new QuotaMeter {label="周",value=61,remainingCents=19203.41,pace=50},new QuotaMeter {label="5h",value=8,remainingCents=371.84,pace=30}}},
             }});
@@ -125,7 +125,8 @@ internal static class TaskbarNativeChecks {
             NativeTaskbar.GetWindowRect(handle,out beforePaint);
             meter.Present();
             NativeTaskbar.GetWindowRect(handle,out afterPaint);
-            Check(meter.AccessibleDescription.Contains("余$1145.14"),"Remaining dollars use two decimal places");
+            Check(meter.AccessibleDescription.Contains("余≈$1145.14"),"Inferred remaining dollars are marked approximate and use two decimal places");
+            Check(meter.AccessibleDescription.Contains("余$1.80"),"Other balances retain their original display");
             Check(meter.AccessibleDescription.Contains("匀速应余 70%"),"Pace is exposed to the tooltip");
             Check(beforePaint.Bounds==afterPaint.Bounds,"Surface upload must not add the parent's offset or move the child");
             Check(meter.PresentedFrames==1,"Initial layered surface was not submitted");
@@ -179,20 +180,21 @@ internal static class TaskbarNativeChecks {
                 new QuotaRow {label="Cursor",meters=new[]{new QuotaMeter {label="模型",value=82.5,remainingCents=114514.4,pace=70}}},
                 new QuotaRow {label="三方",meters=new[]{new QuotaMeter {label="三方",value=12,remainingCents=180,pace=70}}},
                 new QuotaRow {label="Codex",meters=new[]{new QuotaMeter {label="周",value=61,pace=50},new QuotaMeter {label="5h",value=8,pace=30}}},
+                new QuotaRow {label="Kimi",meters=new[]{new QuotaMeter {label="5h",value=75,pace=50},new QuotaMeter {label="周",value=60,pace=50}}},
                 new QuotaRow {label="Devin",meters=new[]{new QuotaMeter {label="日",value=100,pace=60},new QuotaMeter {label="周",value=81.25,pace=50}}},
             }});
-            Check(meter.AccessibleDescription.Contains("Devin"),"Devin fourth row reaches the tooltip");
+            Check(meter.AccessibleDescription.Contains("Devin"),"Devin fifth row reaches the tooltip");
             string devinTooltip=meter.AccessibleDescription.Substring(meter.AccessibleDescription.IndexOf("Devin"));
             Check(devinTooltip.Contains("日") && devinTooltip.Contains("周") && !devinTooltip.Contains("$"),"Devin exposes actual daily/weekly percentages without invented dollars");
-            float fourthHeight=(surfaceHeight-4*scale)/4f;
-            var devinBar=MeterLayout.Bar(MeterLayout.MeterLeft*scale,2*scale+3*fourthHeight,MeterLayout.Segment(surfaceWidth,2,scale),fourthHeight,scale);
+            float fifthHeight=(surfaceHeight-4*scale)/5f;
+            var devinBar=MeterLayout.Bar(MeterLayout.MeterLeft*scale,2*scale+4*fifthHeight,MeterLayout.Segment(surfaceWidth,2,scale),fifthHeight,scale);
             using (var image=new Bitmap(surfaceWidth+40,192,PixelFormat.Format32bppPArgb)) using (var graphics=Graphics.FromImage(image)) {
                 for (int i=0;i<2;i++) {
                     bool light=i==1;
                     typeof(MeterControl).GetField("light",BindingFlags.NonPublic|BindingFlags.Instance).SetValue(meter,light);
                     using (var surface=new Bitmap(surfaceWidth,surfaceHeight,PixelFormat.Format32bppPArgb)) using (var g=Graphics.FromImage(surface)) {
                         meter.Render(g);
-                        Check(TrackSpan(surface,(int)(devinBar.Y+devinBar.Height/2))>20,"Fourth row tracks remain visible in both themes");
+                        Check(TrackSpan(surface,(int)(devinBar.Y+devinBar.Height/2))>20,"Fifth row tracks remain visible in both themes");
                         using (var brush=new SolidBrush(light ? Color.FromArgb(243,243,243) : Color.FromArgb(36,36,36))) graphics.FillRectangle(brush,0,i*96,surfaceWidth+40,96);
                         graphics.DrawImageUnscaled(surface,20,i*96+15);
                     }

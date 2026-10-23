@@ -213,6 +213,18 @@ test("loading notifications update status without rerendering or querying event 
   assert.equal(app.frames.size, 0);
 });
 
+test('cached startup data renders while background networking remains busy', () => {
+  const app = runtime();
+  app.run('settings.activeTab="overview";');
+  app.callbacks.snapshot({ ok: true, loading: false, refreshing: true, cached: true,
+    data: { fetchedAt: Date.now() - 60000 } });
+  assert.ok(app.frames.size > 0);
+  app.run('renderStatus()');
+  assert.equal(app.document.getElementById('bootstrapState').hidden, true);
+  assert.match(app.document.getElementById('statusText').textContent, /本地缓存.*后台同步/);
+  assert.match(app.document.getElementById('syncCountdown').textContent, /前/);
+});
+
 test("unknown quotas are omitted rather than displayed as a full remaining pool", () => {
   const app = runtime();
   assert.equal(app.run('quotaPools({cursorModels:{percentUsed:null},codex:{quota:{windows:[{usedPercent:null,percentRemaining:null}]}}}).length'), 0);
@@ -286,6 +298,45 @@ test("overview card expansion survives the next refresh", () => {
   assert.equal(attributes["aria-expanded"], "true");
   app.run("renderOverview(testData)");
   assert.match(app.document.getElementById("overviewRoot").innerHTML, /class="ov-source devin open"[\s\S]*?aria-expanded="true"/);
+});
+
+test("unified Cursor shows inferred equivalent quota, keeps raw ledger secondary and preserves safe billing labels", () => {
+  const app = runtime();
+  const data = overviewFixture();
+  const resetsAt = Date.now() + 6 * 86400000;
+  Object.assign(data, { subscriptionKind: "x-subscription", usageStatus: { available: true, ok: true }, costs: { cycleCents: 0 } });
+  Object.assign(data.cursorModels, { startsAt: resetsAt - 7 * 86400000, resetsAt, windowMinutes: 10080,
+    samplePool: "cursor-weekly:synthetic", quotaPool: "cursor-weekly", name: "X 共享周额度",
+    quotaEstimate: { usedCents: 125, inferredTotalCents: 5000, packageTotalCents: 5000, packageTotalSource: "cursor-api" },
+    equivalentQuota: {usedCents:500,inferredTotalCents:20000,inferredRemainingCents:19500,unknownFastCount:0} });
+  app.context.testData = data;
+  const html = app.run("overviewSourceHtml(overviewCursor(testData))");
+  assert.match(html, /共享周额度/); assert.match(html, /反推周额度/);
+  assert.match(html, /模型等值已用[\s\S]*?\$5\.00[\s\S]*?≈\$200\.00/);
+  assert.match(html, /等效剩余额度（估算）[\s\S]*?≈\$195\.00/);
+  assert.match(html, /服务端原始额度账本[\s\S]*?\$1\.25[\s\S]*?\$50\.00/);
+  assert.doesNotMatch(html, /三方模型[\s\S]*?ov-ring/);
+  assert.equal((html.match(/ov-ring-value/g) || []).length, 1);
+  assert.equal(app.run("quotaPools(testData)[0].capacityBasis"), "equivalent-dollar");
+  assert.equal(app.run("quotaPools(testData)[0].capacityCents"),20000);
+  assert.equal(app.run("window.LiquidPool.combinedTank(quotaPools(testData)).layers.some(l=>l.id==='cursor-models')"),true);
+  app.context.testData.cursorModels.equivalentQuota.inferredTotalCents=null;
+  assert.equal(app.run("quotaPools(testData)[0].capacityCents"),null);
+  assert.equal(app.run("quotaPools(testData)[0].capacityBasis"),'subscription-credit');
+  assert.match(app.run("overviewSourceHtml(overviewCursor(testData))"),/待反推/);
+  assert.equal(app.run("liveQuotaPoints(testData)[0].resetsAt"), resetsAt);
+  assert.equal(app.run("liveQuotaPoints(testData)[0].pool"), "cursor-weekly:synthetic");
+  app.context.testData.cursorModels.expired = true;
+  assert.match(app.run("overviewSourceHtml(overviewCursor(testData))"), /暂不可用/);
+  app.context.testPage = { events: [{ source: "cursor", model: "grok-4.7", timestamp: Date.now(), input: 10, output: 1,
+    cacheRead: 20, cacheWrite: 0, equivalentCostCents: 1, fastKnown: false,
+    billingCurrency: "USD", billingAmount: "0.0000000000", billingKind: "official",
+    billingBasis: { source: "cursor-dashboard-v2", usageType: "included" } }], total: 1, offset: 0, limit: 40 };
+  app.run("eventPage = testPage; renderEvents()");
+  const events = app.document.getElementById("eventList").innerHTML;
+  assert.match(events, /官方计费[\s\S]*订阅内 Included/);
+  assert.match(events, /速度未知/);
+  assert.doesNotMatch(events, /undefined|汇率待获取|节假日/);
 });
 
 function modelFixture(costAvailable) {
@@ -472,6 +523,20 @@ test("events group by local day, show clock time and a composition bar of the re
   assert.equal(app.document.getElementById("eventPager").innerHTML, "");
 });
 
+test('Cursor request speed badges distinguish user confirmation, local sampling and unknown',()=>{
+  const app=runtime();
+  app.context.testPage={total:3,offset:0,limit:40,events:[
+    {source:'cursor',model:'grok-4.7',timestamp:1000,fast:true,fastKnown:true,tierSource:'user-confirmed',input:1,output:1},
+    {source:'cursor',model:'grok-4.7',timestamp:2000,fast:false,fastKnown:true,tierSource:'local-request-observed',input:1,output:1},
+    {source:'cursor',model:'grok-4.7',timestamp:3000,fastKnown:false,input:1,output:1},
+  ]};
+  app.run('eventPage=testPage; renderEvents()');
+  const html=app.document.getElementById('eventList').innerHTML;
+  assert.match(html,/title="速度由用户确认">Fast<\/span>/);
+  assert.match(html,/title="请求发生时采样的本地模型参数">非 Fast<\/span>/);
+  assert.match(html,/title="速度未知">速度未知<\/span>/);
+});
+
 test("pricing groups consecutive tiers per model and never shows unknown rates as $0", () => {
   const app = runtime();
   app.context.testCatalog = { selectedId: 1, snapshots: [], rows: [
@@ -501,4 +566,13 @@ test("balance range selection persists and requests calendar ranges without an o
     assert.equal(requests.at(-1).cycleKey, null);
     assert.equal(requests.at(-1).pool, "deepseek-balance-CNY");
   }
+});
+
+
+test("Kimi expired selection stays unknown instead of switching to another provider", () => {
+  const app = runtime();
+  app.run('settings.orbPool = "kimi-300";');
+  assert.equal(app.run('selectedQuotaPool([{id:"codex-300",source:"codex"}])'), undefined);
+  assert.equal(app.run('selectedQuotaPool([{id:"kimi-10080",source:"kimi"}])'), undefined);
+  assert.equal(app.run('selectedQuotaPool([{id:"kimi-300",source:"kimi"}]).source'), 'kimi');
 });

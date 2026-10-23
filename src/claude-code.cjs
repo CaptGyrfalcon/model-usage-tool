@@ -125,24 +125,7 @@ class ClaudeCodeScanner {
   }
 
   scanFile(file, events) {
-    const stat = fs.statSync(file);
-    let state = this.fileStates.get(file);
-    if (!state || stat.size < state.offset) state = { offset: 0, remainder: "" };
-    if (stat.size === state.offset) {
-      this.fileStates.set(file, state);
-      return;
-    }
-    const byteLength = stat.size - state.offset;
-    const buffer = Buffer.allocUnsafe(byteLength);
-    const handle = fs.openSync(file, "r");
-    try {
-      fs.readSync(handle, buffer, 0, byteLength, state.offset);
-    } finally {
-      fs.closeSync(handle);
-    }
-    state.offset = stat.size;
-    const lines = `${state.remainder}${buffer.toString("utf8")}`.split(/\r?\n/);
-    state.remainder = lines.pop() || "";
+    const { lines } = require('./scan-checkpoint.cjs').readLines(file, this.fileStates, {});
     for (const line of lines) {
       if (!line.includes('"usage"')) continue;
       let record;
@@ -152,15 +135,28 @@ class ClaudeCodeScanner {
       const existing = event && events.get(event.eventKey);
       if (event && (!existing || event.output >= existing.output)) events.set(event.eventKey, event);
     }
-    this.fileStates.set(file, state);
+  }
+
+  checkpoint() { return { files: [...this.fileStates] }; }
+  restore(saved) {
+    const files = new Map(saved.files);
+    for (const state of files.values()) {
+      if (!Number.isSafeInteger(state.offset) || state.offset < 0 || !state.identity || !state.boundary) throw new Error('Invalid checkpoint');
+    }
+    this.fileStates = files;
   }
 }
 
 let singleton;
 
-function scanClaudeUsage() {
+function scanClaudeUsage(history) {
   if (!singleton) singleton = new ClaudeCodeScanner();
+  require('./scan-checkpoint.cjs').restore(singleton, history, 'claude', singleton.roots);
   return singleton.scan();
+}
+
+function commitClaudeScan(history) {
+  require('./scan-checkpoint.cjs').commit(singleton, history, 'claude', singleton?.roots);
 }
 
 module.exports = {
@@ -171,4 +167,5 @@ module.exports = {
   claudeProjectDirs,
   eventFromRecord,
   scanClaudeUsage,
+  commitClaudeScan,
 };

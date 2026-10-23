@@ -446,36 +446,36 @@ class CodexUsageScanner {
   }
 
   scanFile(file, events) {
-    const stat = fs.statSync(file);
-    let state = this.fileStates.get(file);
-    if (!state || stat.size < state.offset) {
-      state = {
-        offset: 0,
-        remainder: "",
-        sessionId: null,
-        model: "unknown",
-        effort: null,
-        requestTier: null,
-        responseTier: null,
-      };
-    }
-    if (stat.size === state.offset) {
-      this.fileStates.set(file, state);
-      return;
-    }
-    const byteLength = stat.size - state.offset;
-    const buffer = Buffer.allocUnsafe(byteLength);
-    const handle = fs.openSync(file, "r");
-    try {
-      fs.readSync(handle, buffer, 0, byteLength, state.offset);
-    } finally {
-      fs.closeSync(handle);
-    }
-    state.offset = stat.size;
-    const lines = `${state.remainder}${buffer.toString("utf8")}`.split(/\r?\n/);
-    state.remainder = lines.pop() || "";
+    const { state, lines } = require('./scan-checkpoint.cjs').readLines(file, this.fileStates, {
+      sessionId: null,
+      model: "unknown",
+      effort: null,
+      requestTier: null,
+      responseTier: null,
+    });
     for (const line of lines) this.parseLine(line, state, file, events);
-    this.fileStates.set(file, state);
+  }
+
+  checkpoint() {
+    const maps = Object.fromEntries(['fileStates', 'tierTimelines', 'sessionSnapshots', 'logCursors', 'logSnapshots']
+      .map(key => [key, [...this[key]]]));
+    return { ...maps, planType: this.planType, planTimestamp: this.planTimestamp, origins: [...this.origins] };
+  }
+
+  restore(saved) {
+    const keys = ['fileStates', 'tierTimelines', 'sessionSnapshots', 'logCursors', 'logSnapshots'];
+    const maps = Object.fromEntries(keys.map(key => [key, new Map(saved[key])]));
+    for (const state of maps.fileStates.values()) {
+      if (!Number.isSafeInteger(state.offset) || state.offset < 0 || !state.identity || !state.boundary) throw new Error('Invalid checkpoint');
+    }
+    Object.assign(this, maps, { planType: saved.planType, planTimestamp: saved.planTimestamp ?? -Infinity,
+      origins: new Set(saved.origins), sessionRatesDirty: true });
+    this.timestampGroups = new Map();
+    for (const snapshot of this.sessionSnapshots.values()) {
+      const key = `${snapshot.sessionId}:${snapshot.timestamp}`;
+      if (!this.timestampGroups.has(key)) this.timestampGroups.set(key, new Map());
+      this.timestampGroups.get(key).set(snapshot.recordKey, snapshot);
+    }
   }
 
   parseLine(line, state, file, events) {
@@ -544,7 +544,7 @@ class CodexUsageScanner {
         recordFingerprint, recordKey: `session:${sessionId}:${state.lineNumber}:${recordFingerprint}`,
         shortLimit: Object.hasOwn(rateLimits, "primary") && Object.hasOwn(rateLimits, "secondary")
           ? [rateLimits.primary, rateLimits.secondary].some(w => w?.window_minutes === 300) ? "present" : "absent" : "unknown",
-        credits: rateLimits.credits,
+        credits: cleanCredits(rateLimits.credits),
         windows: [rateWindow(rateLimits.primary), rateWindow(rateLimits.secondary)]
           .map((window, index) => window && { ...window, slot: index === 0 ? "primary" : "secondary" }).filter(Boolean) });
       if (!this.latestRateLimit || timestamp >= this.latestRateLimit.timestamp) {
@@ -565,7 +565,7 @@ class CodexUsageScanner {
             primary ? { slot: "primary", ...primary } : null,
             secondary ? { slot: "secondary", ...secondary } : null,
           ].filter(Boolean),
-          credits: rateLimits.credits || null,
+          credits: cleanCredits(rateLimits.credits),
           planType: rateLimits.plan_type || null,
         };
       }
@@ -622,9 +622,19 @@ class CodexUsageScanner {
 
 let singleton;
 
-function scanCodexUsage() {
+function cleanCredits(credits) {
+  if (!credits) return null;
+  return Object.fromEntries(['has_credits', 'unlimited', 'balance'].filter(key => Object.hasOwn(credits, key)).map(key => [key, credits[key]]));
+}
+
+function scanCodexUsage(history) {
   if (!singleton) singleton = new CodexUsageScanner(undefined, { fullHistory: true });
+  require('./scan-checkpoint.cjs').restore(singleton, history, 'codex', singleton.home);
   return singleton.scan();
+}
+
+function commitCodexScan(history) {
+  require('./scan-checkpoint.cjs').commit(singleton, history, 'codex', singleton?.home);
 }
 
 module.exports = {
@@ -639,4 +649,5 @@ module.exports = {
   responseTierFromRecord,
   rateLimitFromResponseHeaders,
   scanCodexUsage,
+  commitCodexScan,
 };

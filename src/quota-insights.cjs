@@ -1,6 +1,7 @@
 const MIN_FORECAST_WINDOW_MS = 5 * 60_000;
 
 function finite(value) {
+  if (value == null || value === "") return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
 }
@@ -43,21 +44,25 @@ function buildQuotaInsights(data, now = Date.now()) {
   if (!data) return [];
   const insights = [];
   const cursorPools = [
-    { id: "cursor-models", label: "Cursor 模型池", pool: data.cursorModels },
+    { id: "cursor-models", label: data.cursorModels?.windowMinutes === 10080 ? "X 共享周额度" : "Cursor 模型池", pool: data.cursorModels },
     { id: "cursor-api", label: "Cursor API 池", pool: data.otherModels },
   ].filter((item) => item.pool);
   const cursorResetsAt = finite(data.billingCycleEnd);
   const cursorStartAt = finite(data.billingCycleStart);
   cursorPools.forEach(({ id, label, pool }) => {
-    const usedPercent = clampPercent(pool.percentUsed);
-    const remainingPercent = clampPercent(pool.percentRemaining) ?? (usedPercent == null ? null : Math.max(0, 100 - usedPercent));
+    const shared = data.subscriptionKind === "x-subscription";
+    const resetsAt = finite(pool.resetsAt) ?? (shared ? null : cursorResetsAt);
+    const startAt = finite(pool.startsAt) ?? (shared ? null : cursorStartAt);
+    const expired = pool.expired || (resetsAt != null && resetsAt <= now);
+    const usedPercent = expired ? null : clampPercent(pool.percentUsed);
+    const remainingPercent = expired ? null : clampPercent(pool.percentRemaining) ?? (usedPercent == null ? null : Math.max(0, 100 - usedPercent));
     insights.push({
       id,
       label,
       usedPercent,
       remainingPercent,
-      resetsAt: cursorResetsAt,
-      forecast: forecastQuota({ usedPercent, startAt: cursorStartAt, resetsAt: cursorResetsAt }, now),
+      resetsAt,
+      forecast: forecastQuota({ usedPercent, startAt, resetsAt }, now),
     });
   });
 
@@ -120,6 +125,14 @@ function buildQuotaInsights(data, now = Date.now()) {
     insights.push({ id: `devin-${window.windowMinutes}`, label: `Devin ${window.name}`,
       usedPercent: window.usedPercent, remainingPercent: window.percentRemaining, resetsAt: window.resetsAt,
       startEstimated: true, forecast: data.devin.subscription?.cached
+        ? { status: "unknown", exhaustionAt: null }
+        : forecastQuota({ usedPercent: window.usedPercent, startAt: window.startsAt, resetsAt: window.resetsAt }, now) });
+  }
+  for (const window of data.kimi?.quota?.windows || []) {
+    if (window.expired) continue;
+    insights.push({ id: window.id, label: `Kimi Code ${window.name}`,
+      usedPercent: window.usedPercent, remainingPercent: window.percentRemaining, resetsAt: window.resetsAt,
+      startEstimated: true, forecast: data.kimi.subscription?.cached
         ? { status: "unknown", exhaustionAt: null }
         : forecastQuota({ usedPercent: window.usedPercent, startAt: window.startsAt, resetsAt: window.resetsAt }, now) });
   }

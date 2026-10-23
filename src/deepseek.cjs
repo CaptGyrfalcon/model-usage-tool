@@ -127,6 +127,8 @@ function parseSession(text) {
 }
 class DeepSeekScanner {
   constructor(roots = sessionRoots()) { this.roots = roots; this.states = new Map(); }
+  checkpoint() { return { files: [...this.states] }; }
+  restore(saved) { this.states = new Map(saved.files); }
   scan() {
     const events = [], errors = [], files = [];
     for (const root of this.roots) {
@@ -135,7 +137,7 @@ class DeepSeekScanner {
     for (const file of new Set(files)) {
       try {
         const stat = fs.statSync(file);
-        const signature = `${stat.size}:${stat.mtimeMs}:${stat.ino}`;
+        const signature = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
         if (this.states.get(file) === signature) continue;
         const bytes = fs.readFileSync(file);
         const text = file.endsWith(".zstd") ? decodeZstd(bytes) : bytes.toString("utf8");
@@ -147,10 +149,14 @@ class DeepSeekScanner {
   }
 }
 let scanner;
-function scanDeepSeekUsage() {
+function scanDeepSeekUsage(history) {
   const roots = sessionRoots();
   if (!scanner || JSON.stringify(scanner.roots) !== JSON.stringify(roots)) scanner = new DeepSeekScanner(roots);
+  require('./scan-checkpoint.cjs').restore(scanner, history, 'deepseek', scanner.roots);
   return scanner.scan();
+}
+function commitDeepSeekScan(history) {
+  require('./scan-checkpoint.cjs').commit(scanner, history, 'deepseek', scanner?.roots);
 }
 function readOptional(file) {
   try { return fs.readFileSync(file, "utf8"); } catch (error) { if (error.code === "ENOENT") return ""; throw error; }
@@ -200,7 +206,7 @@ function normalizeBalances(body, kind) {
   if (!wallets.size) throw new Error("DeepSeek 钱包响应为空");
   return [...wallets.values()].map((wallet) => ({ ...wallet, total: wallet.toppedUp + wallet.granted }));
 }
-async function fetchBalance(history, { credential = resolveCredential(), fetchFn = fetch, now = Date.now() } = {}) {
+async function fetchBalance(history, { credential = resolveCredential(), fetchFn = fetch, now = Date.now(), cachedOnly = false } = {}) {
   if (!credential) {
     history.saveCache("deepseek-active-account", { accountKey: null });
     return { ok: false, cached: false, balances: [], error: "未找到 Harness 登录凭据或 DEEPSEEK_API_KEY" };
@@ -209,6 +215,8 @@ async function fetchBalance(history, { credential = resolveCredential(), fetchFn
   history.saveCache("deepseek-active-account", { accountKey });
   const cacheKey = `deepseek-balance:${accountKey}`;
   const cached = history.loadCache(cacheKey)?.value;
+  if (cachedOnly) return { ...(cached || { accountKey, kind: credential.kind, balances: [] }),
+    ok: Boolean(cached), cached: Boolean(cached), pending: true, error: cached ? null : '余额等待联网同步' };
   try {
     const isAccount = credential.kind === "account";
     const response = await fetchFn(isAccount ? "https://platform.deepseek.com/api/v0/users/get_user_summary" : "https://api.deepseek.com/user/balance", {
@@ -229,4 +237,4 @@ async function fetchBalance(history, { credential = resolveCredential(), fetchFn
     return { ...(cached || { accountKey, kind: credential.kind, balances: [] }), ok: false, cached: Boolean(cached), error: message };
   }
 }
-module.exports = { dshHome, sessionRoots, generationFiles, completeZstdPrefix, decodeZstd, parseSession, DeepSeekScanner, scanDeepSeekUsage, resolveCredential, normalizeBalances, fetchBalance };
+module.exports = { dshHome, sessionRoots, generationFiles, completeZstdPrefix, decodeZstd, parseSession, DeepSeekScanner, scanDeepSeekUsage, commitDeepSeekScan, resolveCredential, normalizeBalances, fetchBalance };

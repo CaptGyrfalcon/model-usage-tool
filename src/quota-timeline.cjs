@@ -6,7 +6,12 @@ const CODEX_RESET_TOLERANCE_MS = 60_000;
 const CLAUDE_RESET_TOLERANCE_MS = 20 * 60_000;
 
 const QUOTA_POOLS = [
+  { id: "kimi-300", source: "kimi", label: "Kimi Code 5 小时", typicalMs: 5 * HOUR_MS },
+  { id: "kimi-10080", source: "kimi", label: "Kimi Code 每周", typicalMs: 7 * DAY_MS },
+  { id: "kimi-month-total", source: "kimi", label: "Kimi Code 月度总额度", typicalMs: null },
+  { id: "kimi-month-code", source: "kimi", label: "Kimi Code 月度 Code", typicalMs: null },
   { id: "cursor-models", source: "cursor", label: "Cursor 模型池", typicalMs: 30 * DAY_MS },
+  { id: "cursor-weekly", source: "cursor", label: "X 共享周额度", typicalMs: 7 * DAY_MS },
   { id: "other-models", source: "cursor", label: "Cursor 三方模型池", typicalMs: 30 * DAY_MS },
   { id: "codex-300", source: "codex", label: "Codex 5 小时", typicalMs: 5 * HOUR_MS },
   { id: "codex-10080", source: "codex", label: "Codex 每周", typicalMs: 7 * DAY_MS },
@@ -41,8 +46,10 @@ function windowMinutesOf(sample) {
 
 function poolIdOf(sample) {
   if (sample?.source === "cursor") {
-    return sample.pool === "cursor-models" ? "cursor-models" : "other-models";
+    if (String(sample.pool).startsWith("cursor-weekly")) return "cursor-weekly";
+    return String(sample.pool).startsWith("cursor-models") ? "cursor-models" : "other-models";
   }
+  if (sample?.source === "kimi") return String(sample.pool || sample.id || "kimi-unknown").split(":")[0];
   const minutes = windowMinutesOf(sample);
   if (sample?.source === "devin") return `devin-${minutes}`;
   const prefix = sample?.source === "claude" ? "claude" : "codex";
@@ -55,7 +62,7 @@ function poolIdOf(sample) {
 function poolMeta(poolId) {
   return QUOTA_POOLS.find((item) => item.id === poolId) || {
     id: poolId,
-    source: String(poolId).startsWith("devin") ? "devin" : String(poolId).startsWith("codex") ? "codex" : String(poolId).startsWith("claude") ? "claude" : "cursor",
+    source: String(poolId).startsWith("kimi") ? "kimi" : String(poolId).startsWith("devin") ? "devin" : String(poolId).startsWith("codex") ? "codex" : String(poolId).startsWith("claude") ? "claude" : "cursor",
     label: poolId,
     typicalMs: DAY_MS,
   };
@@ -101,21 +108,22 @@ function livePointsFromSnapshot(data, now = Date.now()) {
   if (data.cursorModels) {
     points.push({
       source: "cursor",
-      pool: "cursor-models",
-      timestamp: at,
+      pool: data.cursorModels.samplePool || data.cursorModels.quotaPool || "cursor-models",
+      timestamp: data.cursorModels.sampledAt ?? at,
       usedPercent: data.cursorModels.officialPercentUsed ?? data.cursorModels.percentUsed,
-      resetsAt: data.billingCycleEnd,
-      startsAt: data.billingCycleStart,
+      windowMinutes: data.cursorModels.windowMinutes,
+      resetsAt: data.cursorModels.resetsAt ?? (data.subscriptionKind === "x-subscription" ? null : data.billingCycleEnd),
+      startsAt: data.cursorModels.startsEstimated ? null : data.cursorModels.startsAt ?? (data.subscriptionKind === "x-subscription" ? null : data.billingCycleStart),
     });
   }
   if (data.otherModels) {
     points.push({
       source: "cursor",
-      pool: "other-models",
-      timestamp: at,
+      pool: data.otherModels.samplePool || "other-models",
+      timestamp: data.otherModels.sampledAt ?? at,
       usedPercent: data.otherModels.percentUsed,
-      resetsAt: data.billingCycleEnd,
-      startsAt: data.billingCycleStart,
+      resetsAt: data.otherModels.resetsAt ?? data.billingCycleEnd,
+      startsAt: data.otherModels.startsAt ?? data.billingCycleStart,
     });
   }
   const windows = Array.isArray(data.codex?.quota?.windows) && data.codex.quota.windows.length
@@ -145,6 +153,10 @@ function livePointsFromSnapshot(data, now = Date.now()) {
   for (const window of data.devin?.quota?.windows || []) {
     if (window.expired || data.devin.subscription?.cached) continue;
     points.push({ source: "devin", ...window, timestamp: window.sampledAt });
+  }
+  for (const window of data.kimi?.quota?.windows || []) {
+    if (window.expired || data.kimi.subscription?.cached) continue;
+    points.push({ source: "kimi", ...window, timestamp: window.sampledAt });
   }
   return points.map(normalizeSample).filter(Boolean);
 }
@@ -197,7 +209,7 @@ function groupNormalizedCycles(samples, poolId, now) {
     const last = points[points.length - 1];
     const endAt = last.resetsAt || last.timestamp;
     const startAt = last.resetsAt != null
-      ? Math.min(first.timestamp, last.resetsAt - meta.typicalMs)
+      ? last.startsAt ?? Math.min(first.timestamp, last.resetsAt - meta.typicalMs)
       : first.timestamp;
     // Early resets can leave several old deadlines in the future. Only the
     // cycle from the latest observation can still be active.
@@ -222,7 +234,7 @@ function groupNormalizedCycles(samples, poolId, now) {
       })),
     };
   });
-  if (["codex", "claude", "devin"].includes(meta.source)) closeCodexCycles(cycles, now);
+  if (["codex", "claude", "devin", "kimi"].includes(meta.source)) closeCodexCycles(cycles, now);
   return cycles.sort((a, b) => (b.endAt || 0) - (a.endAt || 0));
 }
 
@@ -294,12 +306,13 @@ function extendCompletedCycle(cycle, points, now) {
 
 function cycleReference(cycle, points, poolId) {
   if (!cycle?.key.startsWith("reset:")) return null;
+  if (poolId.startsWith("kimi-month-")) return null;
   const endAt = cycle.endAt;
   if (!Number.isFinite(endAt)) return null;
   const matching = points.filter((point) => resetMatches(cycle.key, point.resetsAt, poolId));
-  if (poolId.startsWith("codex") || poolId.startsWith("claude") || poolId.startsWith("devin")) {
+  if (poolId.startsWith("codex") || poolId.startsWith("claude") || poolId.startsWith("devin") || poolId.startsWith("kimi")) {
     const minutes = matching.findLast((point) => point.windowMinutes > 0)?.windowMinutes;
-    return { startAt: cycle.startAt, endAt, estimated: poolId.startsWith("claude") || poolId.startsWith("devin") || !minutes };
+    return { startAt: cycle.startAt, endAt, estimated: poolId.startsWith("claude") || poolId.startsWith("devin") || poolId.startsWith("kimi") || !minutes };
   }
   const explicit = matching.findLast((point) => point.startsAt != null && point.startsAt < endAt);
   if (explicit) return { startAt: explicit.startsAt, endAt, estimated: false };

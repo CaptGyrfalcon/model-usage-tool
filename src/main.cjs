@@ -7,6 +7,7 @@ const { codexHomePath } = require("./codex.cjs");
 const { claudeProjectDirs } = require("./claude-code.cjs");
 const { claudeAppDataDir } = require("./claude-quota.cjs");
 const { statuslinePath } = require("./claude-statusline.cjs");
+const kimiUsage = require("./kimi.cjs");
 const { credentialsFile: devinCredentialsFile, sessionsFile: devinSessionsFile } = require("./devin.cjs");
 const { smartDockBounds, windowMetrics, windowModeOptions } = require("./window-layout.cjs");
 const { alertLevel } = require("./quota-insights.cjs");
@@ -157,9 +158,16 @@ function createDataWorker() {
   process.env.WIDGET_SYSTEM_APPDATA ||= app.getPath("appData");
   const worker = new Worker(path.join(__dirname, "data-worker.cjs"));
   dataWorker = worker;
-  worker.on("message", ({ id, ok, data, error, stack }) => {
+  worker.on("message", ({ id, ok, data, error, stack, progress, phase }) => {
     const pending = dataTasks.get(id);
     if (!pending) return;
+    if (progress) {
+      latest = { ok: Boolean(data), loading: !data, refreshing: true, cached: Boolean(data), phase,
+        data, error: null, fetchedAt: data?.fetchedAt || null };
+      if (win) win.webContents.send('snapshot', latest);
+      updateTray();
+      return;
+    }
     dataTasks.delete(id);
     if (ok) pending.resolve(data);
     else {
@@ -316,7 +324,12 @@ function updateTray() {
   if (latest.data) {
     const d = latest.data;
     const parts = ["AI 用量"];
-    if (d.cursorModels) parts.push(`Cursor ${Math.max(0, d.cursorModels.percentRemaining).toFixed(2)}%`);
+    if (d.cursorModels) {
+      const pool = d.cursorModels;
+      const remaining = pool.expired || (pool.resetsAt && pool.resetsAt <= Date.now()) || pool.percentRemaining == null
+        ? "—" : `${Math.max(0, pool.percentRemaining).toFixed(2)}%`;
+      parts.push(`${d.subscriptionKind === "x-subscription" ? "X 共享周" : "Cursor"} ${remaining}`);
+    }
     if (d.otherModels) parts.push(`其他模型 ${Math.max(0, d.otherModels.percentRemaining).toFixed(2)}%`);
     if (d.codex?.quota?.primary) parts.push(`Codex ${Math.max(0, d.codex.quota.primary.percentRemaining).toFixed(0)}%`);
     const claudeShort = d.claude?.quota?.primary;
@@ -324,6 +337,7 @@ function updateTray() {
     else if (d.claude) parts.push(`Claude Code 今日 $${(Number(d.claude.costs?.today?.equivalentCostCents || 0) / 100).toFixed(2)}`);
     const wallet = d.deepseek?.balance?.balances?.[0];
     if (wallet) parts.push(`DeepSeek ${wallet.currency === "CNY" ? "¥" : "$"}${wallet.total.toFixed(2)}${d.deepseek.balance.cached ? "（缓存）" : ""}`);
+    for (const w of d.kimi?.quota?.windows || []) parts.push(`Kimi Code ${w.name} ${w.expired ? "待更新" : `${w.percentRemaining.toFixed(0)}%`}${d.kimi.subscription?.cached ? "（缓存）" : ""}`);
     for (const w of d.devin?.quota?.windows || []) parts.push(`Devin ${w.name} ${w.expired ? "待更新" : `${w.percentRemaining.toFixed(0)}%`}${d.devin.subscription?.cached ? "（缓存）" : ""}`);
     tray.setToolTip(parts.join(" · "));
   } else if (latest.error) {
@@ -750,14 +764,14 @@ async function performPull({ forcePricing = false, sources = null } = {}) {
   activePull = (async () => {
     try {
       const data = await runDataTask("fetch-snapshot", { forcePricing, sources });
-      latest = { ok: true, loading: false, data, error: null, fetchedAt: Date.now() };
+      latest = { ok: true, loading: false, refreshing: false, data, error: null, fetchedAt: data.fetchedAt };
     } catch (err) {
       latest = {
         ok: false,
         loading: false,
         data: latest.data || null,
         error: err.message || String(err),
-        fetchedAt: Date.now(),
+        fetchedAt: latest.fetchedAt || latest.data?.fetchedAt || null,
       };
     } finally {
       activePull = null;
@@ -800,6 +814,8 @@ function startClaudeWatch() {
     ...claudeProjectDirs().map((dir) => [dir, true, (name) => name.endsWith(".jsonl"), "claude"]),
     // The desktop app rewrites its plan usage samples every 15 minutes.
     [claudeAppDataDir(), false, (name) => name === "plan-usage-history.json", "claude"],
+    [path.dirname(kimiUsage.credentialsFile()), false, () => true, "kimi"],
+    [kimiUsage.sessionsDir(), true, (name) => name.endsWith("wire.jsonl"), "kimi"],
     [path.dirname(devinCredentialsFile()), false, (name) => name === path.basename(devinCredentialsFile()), "devin"],
     [path.dirname(devinSessionsFile()), false, (name) => name === path.basename(devinSessionsFile()) || name === `${path.basename(devinSessionsFile())}-wal`, "devin"],
     [path.dirname(statuslinePath()), false, (name) => name === path.basename(statuslinePath()), "claude"],
@@ -907,7 +923,7 @@ ipcMain.handle("export-usage-events", async (_event, payload) => {
   exporting = true;
   try {
     const kind = payload.kind;
-    const source = ["cursor", "codex", "claude", "deepseek", "devin"].includes(payload.source) ? payload.source : "all";
+    const source = ["cursor", "codex", "claude", "deepseek", "devin", "kimi"].includes(payload.source) ? payload.source : "all";
     const query = String(payload.query || "");
     const stamp = new Date().toISOString().slice(0, 19).replaceAll(":", "-");
     const result = await dialog.showSaveDialog(win, {

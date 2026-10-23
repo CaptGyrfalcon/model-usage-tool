@@ -72,7 +72,7 @@ function normalizeStatus(payload, now = Date.now()) {
     billingStrategy: info.billingStrategy ?? null, planStart: time(plan.planStart), planEnd: time(plan.planEnd),
     quota: { windows }, credits, sampledAt: now };
 }
-async function fetchSubscription(history, { now = Date.now(), fetchImpl = fetch, file = credentialsFile(), force = false } = {}) {
+async function fetchSubscription(history, { now = Date.now(), fetchImpl = fetch, file = credentialsFile(), force = false, cachedOnly = false } = {}) {
   let credential;
   try { credential = readCredential(file); }
   catch (error) { history.saveCache("devin-active-account", { accountKey: null }); return { ok: false, cached: false, error: error.message }; }
@@ -86,6 +86,8 @@ async function fetchSubscription(history, { now = Date.now(), fetchImpl = fetch,
   const decorate = (value, cached, error = null) => ({ ...value, accountKey, ok: !error, cached, error,
     quota: { windows: value.quota.windows.map(w => ({ ...w, pool: `devin-${w.windowMinutes}:${accountKey}`,
       expired: w.resetsAt != null && w.resetsAt <= now })) } });
+  if (cachedOnly) return previous ? { ...decorate(previous, true), pending: true }
+    : { ok: false, cached: false, accountKey, pending: true, error: '订阅等待联网同步' };
   // Normal widget refreshes share a one-minute, account-specific cache.
   if (!force && previous && now >= previous.sampledAt && now - previous.sampledAt < 60000) return decorate(previous, true);
   if (!force && attempt?.error && now >= attempt.at && now - attempt.at < 60000) {
@@ -161,6 +163,9 @@ class DevinUsageScanner {
     this.eventSignatures = new Map();
   }
 
+  checkpoint() { return { signature: this.signature, events: [...this.eventSignatures] }; }
+  restore(saved) { this.eventSignatures = new Map(saved.events); this.signature = saved.signature; }
+
   scan() {
     let signature;
     try {
@@ -184,11 +189,15 @@ class DevinUsageScanner {
   }
 }
 let usageScanner;
-function scanIncrementalDevinUsage() {
+function scanIncrementalDevinUsage(history) {
   const file = sessionsFile();
   if (!usageScanner || usageScanner.file !== file) usageScanner = new DevinUsageScanner(file);
+  require('./scan-checkpoint.cjs').restore(usageScanner, history, 'devin', file);
   return usageScanner.scan();
 }
+function commitDevinScan(history) {
+  require('./scan-checkpoint.cjs').commit(usageScanner, history, 'devin', usageScanner?.file);
+}
 
-module.exports = { STATUS_PATH, devinHome, credentialsFile, sessionsFile, readCredential, normalizeStatus, DevinUsageScanner, scanIncrementalDevinUsage,
+module.exports = { STATUS_PATH, devinHome, credentialsFile, sessionsFile, readCredential, normalizeStatus, DevinUsageScanner, scanIncrementalDevinUsage, commitDevinScan,
   fetchSubscription, eventFromMetadata, scanDevinUsage };

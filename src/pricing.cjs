@@ -1,6 +1,8 @@
 const DAY_MS = 86_400_000;
 const codexAccounting = require("./codex-accounting.cjs");
 const { billingUsdPricing } = require("./deepseek-usd.cjs");
+const { KIMI_PRICING_URL, KIMI_CN_PRICING_URL, KIMI_MODELS_URL, KIMI_CACHE_URL, KIMI_PRICING_VERSION,
+  kimiModels, mergeKimiModels, fetchKimiPricing, priceKimiEvent } = require('./kimi-pricing.cjs');
 const OPENAI_PRICING_URL = "https://developers.openai.com/api/docs/pricing.md";
 const CURSOR_PRICING_URL = "https://cursor.com/docs/models-and-pricing.md";
 const ANTHROPIC_PRICING_URL = "https://platform.claude.com/docs/en/about-claude/pricing";
@@ -207,15 +209,20 @@ function mergeFallbackCatalog(snapshot, now = Date.now()) {
     devin: { ...clone(FALLBACK_DEVIN_MODELS),
       ...Object.fromEntries(Object.entries(base.models || {}).filter(([name]) => name.startsWith("gpt-"))),
       ...(base.modelsBySource?.claude || {}), ...(base.modelsBySource?.devin || {}) },
+    kimi: mergeKimiModels(base.modelsBySource?.kimi),
   };
+  base.kimiPricingVersion = KIMI_PRICING_VERSION;
+  base.sourceUrls = [...new Set([...(base.sourceUrls || []), KIMI_PRICING_URL, KIMI_CN_PRICING_URL, KIMI_MODELS_URL, KIMI_CACHE_URL])];
   return base;
 }
 
 function catalogModel(snapshot, source, key) {
+  if (source === "kimi") return snapshot?.modelsBySource?.kimi?.[key] || null;
   return snapshot?.modelsBySource?.[source]?.[key] || snapshot?.models?.[key] || null;
 }
 
 function fallbackModel(source, key) {
+  if (source === "kimi") return null;
   if (source === "devin") return FALLBACK_DEVIN_MODELS[key] || null;
   if (source === "claude") return FALLBACK_CLAUDE_MODELS[key] || null;
   if (source === "codex") return FALLBACK_CODEX_MODELS[key] || FALLBACK_MODELS[key] || null;
@@ -232,8 +239,10 @@ function builtInSnapshot(now = Date.now()) {
       cursor: clone(FALLBACK_CURSOR_MODELS),
       claude: clone(FALLBACK_CLAUDE_MODELS),
       devin: clone(FALLBACK_DEVIN_MODELS),
+      kimi: kimiModels(),
     },
-    sourceUrls: [OPENAI_PRICING_URL.replace(/\.md$/, ""), CURSOR_PRICING_URL.replace(/\.md$/, ""), ANTHROPIC_PRICING_URL, DEVIN_PRICING_URL.replace(/\.md$/, "")],
+    kimiPricingVersion: KIMI_PRICING_VERSION,
+    sourceUrls: [OPENAI_PRICING_URL.replace(/\.md$/, ""), CURSOR_PRICING_URL.replace(/\.md$/, ""), ANTHROPIC_PRICING_URL, DEVIN_PRICING_URL.replace(/\.md$/, ""), KIMI_PRICING_URL, KIMI_MODELS_URL, KIMI_CACHE_URL],
     note: "内置的最近一次官方价目表；联网更新失败时使用。",
   };
 }
@@ -357,18 +366,32 @@ async function fetchText(url) {
   return response.text();
 }
 
-async function refreshPricing(history, { force = false, now = Date.now() } = {}) {
-  const latest = history.latestPricingSnapshot?.() || null;
+async function refreshPricing(history, { force = false, now = Date.now(), cachedOnly = false } = {}) {
+  let latest = history.latestPricingSnapshot?.() || null;
+  if (!latest && cachedOnly && typeof history.savePricingSnapshot === 'function') {
+    latest = builtInSnapshot(now);
+    latest.id = history.savePricingSnapshot(latest);
+  }
+  // Add the verified catalog as a NEW snapshot, including during cached startup.
+  // Old snapshots remain unchanged, and only previously unpriced calls fill in.
+  if (latest && (!latest.modelsBySource?.kimi || latest.kimiPricingVersion !== KIMI_PRICING_VERSION)) {
+    latest = { ...mergeFallbackCatalog(latest, now), fetchedAt: now };
+    latest.id = history.savePricingSnapshot(latest);
+  }
   const attempt = history.loadCache("pricing-last-attempt");
+  if (cachedOnly) return { snapshot: mergeFallbackCatalog(latest || builtInSnapshot(now)), updated: false,
+    nextCheckAt: attempt ? attempt.updatedAt + DAY_MS : null };
   if (!force && attempt && now - attempt.updatedAt < DAY_MS) {
     return { snapshot: mergeFallbackCatalog(latest || builtInSnapshot(now)), updated: false, nextCheckAt: attempt.updatedAt + DAY_MS };
   }
   history.saveCache("pricing-last-attempt", { at: now, force: Boolean(force) });
-  const results = await Promise.allSettled([fetchText(OPENAI_PRICING_URL), fetchText(CURSOR_PRICING_URL), fetchText(DEVIN_PRICING_URL)]);
+  const results = await Promise.allSettled([fetchText(OPENAI_PRICING_URL), fetchText(CURSOR_PRICING_URL), fetchText(DEVIN_PRICING_URL), fetchKimiPricing(fetchText)]);
   const previous = mergeFallbackCatalog(latest);
   let codexModels = clone(previous.modelsBySource.codex);
   let cursorModels = clone(previous.modelsBySource.cursor);
   let devinModels = clone(previous.modelsBySource.devin);
+  let kimiCatalog = clone(previous.modelsBySource.kimi);
+  let kimiUpdated = false;
   const errors = [];
   for (const [index, parser, label] of [[0, parseOpenAiPricing, "OpenAI"], [1, parseCursorPricing, "Cursor"]]) {
     try {
@@ -383,14 +406,21 @@ async function refreshPricing(history, { force = false, now = Date.now() } = {})
     if (results[2].status === "rejected") throw results[2].reason;
     devinModels = { ...devinModels, ...parseDevinListPricing(results[2].value) };
   } catch { errors.push("Devin 官方原价更新失败，保留已有原价"); }
+  try {
+    if (results[3].status === "rejected") throw results[3].reason;
+    kimiCatalog = { ...kimiCatalog, ...results[3].value.models };
+    kimiUpdated = true;
+    if (results[3].value.warnings.length) errors.push(results[3].value.warnings.join('；'));
+  } catch { errors.push('Kimi 官方原价更新失败，保留已有原价'); }
   const snapshot = {
     fetchedAt: now,
-    status: errors.length ? (errors.length === 3 ? "built-in" : "remote-partial") : "remote",
+    status: errors.length ? (errors.length === 4 && !kimiUpdated ? "built-in" : "remote-partial") : "remote",
     models: { ...cursorModels, ...codexModels },
     modelsBySource: { codex: codexModels, cursor: cursorModels, claude: clone(previous.modelsBySource.claude),
-      devin: { ...devinModels, ...codexModels, ...clone(previous.modelsBySource.claude) } },
-    sourceUrls: [OPENAI_PRICING_URL.replace(/\.md$/, ""), CURSOR_PRICING_URL.replace(/\.md$/, ""), ANTHROPIC_PRICING_URL, DEVIN_PRICING_URL.replace(/\.md$/, "")],
-    note: errors.length ? errors.join("；") : "已从 OpenAI、Cursor 与 Devin 官方文档更新。",
+      devin: { ...devinModels, ...codexModels, ...clone(previous.modelsBySource.claude) }, kimi: kimiCatalog },
+    kimiPricingVersion: KIMI_PRICING_VERSION,
+    sourceUrls: previous.sourceUrls,
+    note: errors.length ? errors.join("；") : "已从 OpenAI、Cursor、Devin 与 Kimi 官方文档更新。",
   };
   if (snapshot.status !== "built-in" || !latest) snapshot.id = history.savePricingSnapshot(snapshot);
   else snapshot.id = latest?.id || history.savePricingSnapshot(snapshot);
@@ -476,6 +506,7 @@ function scaleComponents(parts, total) {
 
 function priceEvent(event, snapshot, { authoritativeTotalCents = null, authoritativeSource = "model-total", fallbackSnapshot = null } = {}) {
   const source = String(event.source || "").toLowerCase();
+  if (source === 'kimi') return priceKimiEvent(event, snapshot, fallbackSnapshot);
   if (source === "deepseek") {
     const billing = billingUsdPricing(event);
     if (billing) return billing;
@@ -570,9 +601,9 @@ function priceEvent(event, snapshot, { authoritativeTotalCents = null, authorita
     equivalentCostCents: totalCost(selected),
     equivalentCostLowCents: totalCost(low),
     equivalentCostHighCents: totalCost(high),
-    quotaEquivalentCostCents: source === "devin" ? null : quotaSelected,
-    quotaEquivalentCostLowCents: source === "devin" ? null : quotaLow,
-    quotaEquivalentCostHighCents: source === "devin" ? null : quotaHigh,
+    quotaEquivalentCostCents: ["devin", "kimi"].includes(source) ? null : quotaSelected,
+    quotaEquivalentCostLowCents: ["devin", "kimi"].includes(source) ? null : quotaLow,
+    quotaEquivalentCostHighCents: ["devin", "kimi"].includes(source) ? null : quotaHigh,
     pricingSnapshotId: snapshot?.id || null,
     pricingStatus: Number.isFinite(authoritative)
       ? "api-total-allocated"

@@ -244,6 +244,8 @@ body:not(.fullscreen) .ev-row:hover { background: var(--surface-2); border-color
 .pr-tier .speed-pill { flex: none; height: calc(16 * var(--u)); padding: 0 calc(6 * var(--u)); font-size: calc(9.5 * var(--u)); }
 .pr-tier b { color: var(--text); font-size: calc(11.5 * var(--u)); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pr-tier b.zero { color: var(--soft); font-weight: 500; }
+.pr-cache-rate { display: flex; flex-direction: column; align-items: flex-end; gap: calc(2 * var(--u)); }
+.pr-cache-rate small { color: var(--soft); font-size: calc(9 * var(--u)); white-space: nowrap; }
 
 /* Fullscreen */
 body.fullscreen :is(#trendsView, #levelsView, #eventsView, #pricingView).active { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-auto-rows: max-content; gap: calc(10 * var(--u)); align-content: start; }
