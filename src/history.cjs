@@ -7,6 +7,7 @@ const { CURSOR_EVENT_KEY_PREFIX, cursorEventKeyFromLegacy } = require("./identit
 const APP_DIR = path.join(os.homedir(), "AppData", "Roaming", "cursor-usage-widget");
 const HISTORY_DB_PATH = path.join(APP_DIR, "usage-history.sqlite");
 const LEGACY_HISTORY_PATH = path.join(APP_DIR, "history.json");
+const eventRowOrder = new WeakMap();
 
 function finite(value, fallback = 0) {
   const number = Number(value);
@@ -613,10 +614,35 @@ class UsageHistory {
 
   getEvents({ sources, start = 0, end = Date.now() + 60_000, copy = true } = {}) {
     if (!this.readCache) return this.readEvents({ sources, start, end });
-    const list = [...new Set(Array.isArray(sources) ? sources.filter(Boolean) : sources ? [sources] : [])].sort();
-    const events = this.readCache.get("events", JSON.stringify(list), list.length ? list : null,
-      () => this.readEvents({ sources: list, start: Number.MIN_SAFE_INTEGER, end: Number.MAX_SAFE_INTEGER }));
-    const selected = events.filter(event => event.timestamp >= Math.trunc(start) && event.timestamp < Math.trunc(end));
+    if (this.db.isTransaction !== false) return this.readEvents({ sources, start, end });
+    const revision = this.readCache.revision('events');
+    let list = [...new Set(Array.isArray(sources) ? sources.filter(Boolean) : sources ? [sources] : [])].sort();
+    if (!list.length) list = this.readCache.get('events', 'source-list', null,
+      () => this.db.prepare('SELECT DISTINCT source FROM usage_events ORDER BY source').all().map(row => row.source));
+    let selected = [];
+    for (const source of list) {
+      const bounds = this.readCache.get('events', `bounds:${source}`, [source], () => ({
+        first: this.db.prepare('SELECT timestamp FROM usage_events WHERE source=? ORDER BY timestamp LIMIT 1').get(source)?.timestamp,
+        last: this.db.prepare('SELECT timestamp FROM usage_events WHERE source=? ORDER BY timestamp DESC LIMIT 1').get(source)?.timestamp,
+      }));
+      if (bounds.first == null) continue;
+      const lower = Math.max(Math.trunc(start), bounds.first);
+      const upper = Math.min(Math.trunc(end), bounds.last + 1);
+      if (!(upper > lower)) continue;
+      const rows = this.readCache.range('events', `rows:${source}`, [source], lower, upper,
+        (from, to) => this.readEvents({ sources: source, start: from, end: to }));
+      if (list.length === 1) selected = rows;
+      else for (const row of rows) selected.push(row);
+    }
+    // Reuse canonical source rows, including SQL row order for equal timestamps.
+    if (list.length > 1) selected.sort((a, b) => a.timestamp - b.timestamp || eventRowOrder.get(a) - eventRowOrder.get(b));
+    if (this.readCache.revision('events') !== revision) {
+      // An external import may race the separate source/range reads. Fall back
+      // to one SQL snapshot instead of returning a mixture of revisions.
+      const fresh = this.readEvents({ sources, start, end });
+      if (!copy) fresh.forEach(Object.freeze);
+      return fresh;
+    }
     // Internal statistics read frozen rows; public callers receive detached rows.
     return copy ? selected.map(event => ({ ...event, ...(event.billingBasis ? { billingBasis: structuredClone(event.billingBasis) } : {}) })) : selected;
   }
@@ -625,9 +651,10 @@ class UsageHistory {
     const sourceList = Array.isArray(sources) ? sources.filter(Boolean) : sources ? [sources] : [];
     const whereSource = sourceList.length ? ` AND source IN (${sourceList.map(() => "?").join(",")})` : "";
     const rows = suppliedRows || this.db
-      .prepare(`SELECT * FROM usage_events WHERE timestamp >= ? AND timestamp < ?${whereSource} ORDER BY timestamp ASC`)
+      .prepare(`SELECT rowid AS _cache_rowid, * FROM usage_events WHERE timestamp >= ? AND timestamp < ?${whereSource} ORDER BY timestamp ASC, rowid ASC`)
       .all(Math.trunc(start), Math.trunc(end), ...sourceList);
-    return rows.map((row) => ({
+    return rows.map((row) => {
+      const event = {
       ...eventFromRow(row),
       source: row.source,
       eventKey: row.event_key,
@@ -660,7 +687,10 @@ class UsageHistory {
       pricingSnapshotId: row.pricing_snapshot_id,
       pricingStatus: row.pricing_status,
       count: row.request_count,
-    }));
+      };
+      eventRowOrder.set(event, row._cache_rowid || 0);
+      return event;
+    });
   }
 
   getUnpricedEvents(limit = 20_000) {
@@ -1006,10 +1036,16 @@ class UsageHistory {
   }
 
   saveCache(key, value) {
-    this.db.prepare(`
+    this.saveCacheSerialized(key, JSON.stringify(value));
+  }
+
+  // Internal callers can reuse a canonical JSON string already needed for rollback.
+  saveCacheSerialized(key, json) {
+    this.cacheWriteStatement ||= this.db.prepare(`
       INSERT INTO app_cache (key, value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-    `).run(String(key), JSON.stringify(value), Date.now());
+    `);
+    this.cacheWriteStatement.run(String(key), json, Date.now());
   }
 
   loadCache(key) {

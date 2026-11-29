@@ -229,6 +229,7 @@ class CodexUsageScanner {
     this.logSnapshots = new Map();
     this.sessionRatesDirty = true;
     this.sessionRateLimit = null;
+    this.checkpointRevision = 0;
   }
 
   updatePlanType(planType, timestamp) {
@@ -236,6 +237,7 @@ class CodexUsageScanner {
     if (!planType || !Number.isFinite(timestamp) || timestamp <= this.planTimestamp) return;
     this.planType = String(planType);
     this.planTimestamp = timestamp;
+    this.checkpointRevision++;
   }
 
   loadTierTimelines() {
@@ -299,6 +301,7 @@ class CodexUsageScanner {
       // Advance only after a successful consistent read. Irrelevant new logs
       // advance the cursor too, so they never rescan the historical prefix.
       this.logCursors.set(kind, { id: maxId, identity, signature });
+      this.checkpointRevision++;
       return rows;
     } finally {
       try { db?.close(); } catch {}
@@ -392,7 +395,7 @@ class CodexUsageScanner {
     this.latestRateLimit = this.sessionRateLimit;
     this.loadRateLimitFromLogs();
     for (const file of this.fileStates.keys()) {
-      if (!present.has(file)) this.fileStates.delete(file);
+      if (!present.has(file)) { this.fileStates.delete(file); this.checkpointRevision++; }
     }
     return {
       available: true,
@@ -426,6 +429,7 @@ class CodexUsageScanner {
   }
 
   collectSessionSnapshot(snapshot) {
+    this.checkpointRevision++;
     this.sessionRatesDirty = true;
     const groupKey = `${snapshot.sessionId}:${snapshot.timestamp}`;
     const group = this.timestampGroups.get(groupKey) || new Map();
@@ -446,13 +450,14 @@ class CodexUsageScanner {
   }
 
   scanFile(file, events) {
-    const { state, lines } = require('./scan-checkpoint.cjs').readLines(file, this.fileStates, {
+    const { state, lines, changed } = require('./scan-checkpoint.cjs').readLines(file, this.fileStates, {
       sessionId: null,
       model: "unknown",
       effort: null,
       requestTier: null,
       responseTier: null,
     });
+    if (changed) this.checkpointRevision++;
     for (const line of lines) this.parseLine(line, state, file, events);
   }
 
@@ -470,6 +475,7 @@ class CodexUsageScanner {
     }
     Object.assign(this, maps, { planType: saved.planType, planTimestamp: saved.planTimestamp ?? -Infinity,
       origins: new Set(saved.origins), sessionRatesDirty: true });
+    this.checkpointRevision++;
     this.timestampGroups = new Map();
     for (const snapshot of this.sessionSnapshots.values()) {
       const key = `${snapshot.sessionId}:${snapshot.timestamp}`;

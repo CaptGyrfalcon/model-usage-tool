@@ -146,7 +146,8 @@ class ParameterObserver {
     history.db.prepare(`INSERT INTO cursor_local_call_intervals
       (account_key,call_key,turn_key,start_timestamp,end_timestamp) VALUES (?,?,?,?,?)
       ON CONFLICT(account_key,call_key,start_timestamp) DO UPDATE
-      SET end_timestamp=MAX(cursor_local_call_intervals.end_timestamp,excluded.end_timestamp)`)
+      SET end_timestamp=excluded.end_timestamp
+      WHERE excluded.end_timestamp>cursor_local_call_intervals.end_timestamp`)
       .run(account,stream.callKey,stream.turnKey,stream.start,stream.end);
   }
   observeStream(history, account, c, humans, now) {
