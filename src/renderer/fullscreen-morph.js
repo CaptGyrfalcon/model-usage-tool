@@ -4,7 +4,7 @@
     ".ov-hero", ".ov-hero-main strong", ".ov-spark", ".ov-source", ".ov-logo", ".ov-source-title", ".ov-window", ".ov-ring", ".ov-recent",
     ".detail-card", ".section-heading", ".segmented", ".chart-card", ".chart-card svg",
     ".logo-switch", ".md-toolbar", ".md-row", ".md-logo", ".md-bar", ".md-donut-panel", ".md-donut-visual",
-    ".vw-toolbar", ".vw-stat", ".vw-card", ".lv-pool", ".ev-row", ".pr-head", ".pr-group",
+    ".vw-toolbar", ".vw-stat", ".vw-card", ".lv-period", ".ev-row", ".pr-head", ".pr-group",
   ];
   function stageGeometry(plan, fullscreen) {
     const box = fullscreen ? plan.stage : plan.widget;
@@ -56,8 +56,8 @@
           name(node, `morph-${prefix}-${index}`);
         }
       }
-      // Give individual text runs their own geometry instead of stretching a whole card's typography.
-      for (const node of surface?.querySelectorAll("span, strong, b, small, h1, h2, h3, label") || []) {
+      // Only morph headline titles individually so cards glide cleanly without text confetti.
+      for (const node of surface?.querySelectorAll("h1, h2") || []) {
         if (named.has(node) || node.children.length || !node.textContent.trim()) continue;
         if (!visible(node)) continue;
         let cursor = node;

@@ -7,12 +7,18 @@ let modelUsage = null;
 let modelUsageRequest = 0;
 let quotaTimeline = null;
 let quotaTimelineRequest = 0;
+let levelChartFrame = 0;
+let levelProviderKey = "";
+let levelPeriodKey = "";
+const providerLevelPools = {};
+const levelProviderPool = {};
 let eventPage = null;
 let eventPageRequest = 0;
 let pricingCatalog = null;
 let pricingCatalogRequest = 0;
 let eventQueryDraft = "";
 let eventSearchTimer = null;
+const eventQueries = new Map();
 let selectedCycleKey = null;
 let selectedPricingId = null;
 let renderFrame = null;
@@ -25,6 +31,8 @@ let customTrendLoading = false;
 let customTrendFormKey = null;
 let trendChartScroll = { key: null, left: 0 };
 let chartHoveredIndex = -1;
+let activityHoveredCell = null;
+let activityByDay = new Map();
 let chartTooltipFrame = null;
 let chartTooltipVisible = false;
 let chartTooltipPosition = { x: 0, y: 0, targetX: 0, targetY: 0 };
@@ -65,6 +73,8 @@ let settings = {
   orbPoolCombined: false,
   intervalMs: 30_000,
   activeTab: "overview",
+  fullscreenLayout: "features",
+  fullscreenProvider: "all",
   modelRange: "month1",
   modelPrecision: "coarse",
   modelView: "list",
@@ -76,6 +86,8 @@ let settings = {
   trendBreakdown: false,
   trendSpeedBreakdown: false,
   trendModelBreakdown: false,
+  heatModelSort: false,
+  heatDollar: false,
   dataSource: "all",
   quotaLevelPool: "cursor-models",
   balanceRange: "day",
@@ -129,21 +141,12 @@ function formatRequestUsd(event, cents) {
   return Math.abs(dollars)<0.000001 ? "<$0.000001" : `$${dollars.toFixed(6)}`;
 }
 
-const SOURCE_NAMES = { cursor: "Cursor", codex: "Codex", claude: "Claude Code", deepseek: "DeepSeek Harness", devin: "Devin", kimi: "Kimi Code" };
+const SOURCE_NAMES = { cursor: "Cursor", codex: "Codex", claude: "Claude Code", deepseek: "DeepSeek Harness", devin: "Devin", kimi: "Kimi Code", antigravity: "Antigravity", zcode: "ZCode" };
 function formatBalance(value, currency = "CNY") {
   return value == null || !Number.isFinite(Number(value)) ? "—" : `${currency === "CNY" ? "¥" : "$"}${Number(value).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4, useGrouping: false })}`;
 }
 function sourceName(source) {
   return SOURCE_NAMES[source] || "Cursor";
-}
-
-function formatUsdRange(low, high) {
-  if (low == null && high == null) return "—";
-  const a = Number(low ?? high);
-  const b = Number(high ?? low);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return "—";
-  if (Math.abs(b - a) < Math.max(0.01, Math.abs(a) * 0.005)) return formatUsd(a);
-  return `${formatUsd(a)}–${formatUsd(b)}`;
 }
 
 function formatPct(n) {
@@ -223,82 +226,41 @@ function toneClass(pct) {
 function quotaPools(d) {
   if (!d) return [];
   const pools = [];
-  const addPool = (id, name, value, remaining, detail, precision, speedUsage, metadata = {}) => {
-    if (value == null || value === "") return;
-    const used = Number(value);
-    if (!Number.isFinite(used)) return;
+  const now = Date.now();
+  const addPool = (id, name, quota, detail, precision, source) => {
+    const remaining = window.OfficialQuota.remaining(quota, now);
+    if (remaining == null) return;
+    const dollars = window.OfficialQuota.dollarQuota(quota);
     pools.push({
-      id,
-      name,
-      used: Math.min(100, Math.max(0, used)),
-      remaining: remaining != null && Number.isFinite(Number(remaining)) ? Number(remaining) : Math.max(0, 100 - used),
-      detail,
-      precision,
-      speedUsage: speedUsage || { normal: 0, fast: 0, unknown: 0, total: 0 },
-      ...metadata,
+      id, name, source, detail, precision, remaining, used: 100 - remaining,
+      speedUsage: quota.speedUsage,
+      capacityCents: dollars.limit,
+      remainingCents: dollars.remaining,
+      resetsAt: quota.resetsAt,
+      startsAt: quota.startsAt,
     });
   };
-  if (d.cursorModels) {
-    const shared = d.subscriptionKind === "x-subscription";
-    const displayQuota = shared ? d.cursorModels.equivalentQuota || {} : d.cursorModels.quotaEstimate || {};
-    addPool("cursor-models", shared ? "X 共享周额度" : "Cursor 模型池", d.cursorModels.expired ? null : d.cursorModels.percentUsed,
-      d.cursorModels.percentRemaining, shared ? `Grok / Cursor · ${formatQuotaReset(d.cursorModels.resetsAt) || "重置时间未知"}` : "Grok / Composer", 2, d.cursorModels.speedUsage, {
-      capacityCents: shared ? finiteOrNull(displayQuota.inferredTotalCents) : window.LiquidPool.capacityOf(d.cursorModels),
-      usedCents: finiteOrNull(displayQuota.usedCents),
-      capacityEstimated: shared || displayQuota.packageTotalSource !== "cursor-api",
-      capacityBasis: shared && displayQuota.inferredTotalCents == null ? "subscription-credit" : "equivalent-dollar",
-      capacityLabel: shared ? `反推等效周额度 ${displayQuota.inferredTotalCents == null ? "待反推" : `≈${formatUsd(displayQuota.inferredTotalCents)}`}${displayQuota.stale ? "（上次估算）" : ""}` : null,
-      resetsAt: d.cursorModels.resetsAt,
-      startsAt: d.cursorModels.startsAt,
-    });
+  const shared = d.subscriptionKind === "x-subscription";
+  addPool("cursor-models", shared ? "X 共享周额度" : "Cursor 模型池", d.cursorModels, "Grok / Composer", 2, "cursor");
+  addPool("cursor-api", "Cursor 三方模型池", d.otherModels, "Claude / GPT 等", 2, "cursor");
+  for (const [index, quota] of codexQuotaWindows(d.codex).entries()) {
+    const key = quota.windowMinutes || quota.slot || `slot-${index}`;
+    addPool(`codex-window-${key}`, `Codex · ${quota.name || "额度窗口"}`, quota,
+      formatQuotaReset(quota.resetsAt) || "重置时间未知", 0, "codex");
   }
-  if (d.otherModels) {
-    addPool("cursor-api", "Cursor API 池", d.otherModels.percentUsed, d.otherModels.percentRemaining, "Claude / GPT 等", 2, d.otherModels.speedUsage, {
-      capacityCents: window.LiquidPool.capacityOf(d.otherModels),
-      usedCents: Number(d.otherModels.quotaEstimate?.usedCents) || null,
-      capacityEstimated: d.otherModels.quotaEstimate?.packageTotalSource !== "cursor-api",
-    });
-  }
-  const addCodexPool = (quota, fallbackSlot) => {
-    if (!quota) return;
-    const used = quota.usedPercent != null && Number.isFinite(Number(quota.usedPercent)) ? Number(quota.usedPercent)
-      : quota.percentRemaining != null ? 100 - Number(quota.percentRemaining) : null;
-    const minutes = Number(quota.windowMinutes);
-    const windowKey = Number.isFinite(minutes) && minutes > 0 ? String(minutes) : quota.slot || fallbackSlot;
-    const reset = quota.expired
-      ? "已重置 · 等待新请求同步"
-      : formatQuotaReset(quota.resetsAt) || d.codex?.planName || "Codex";
-    addPool(`codex-window-${windowKey}`, `Codex · ${quota.name || "额度窗口"}`, used, quota.percentRemaining, reset, 0, quota.speedUsage, {
-      source: "codex",
-      windowMinutes: Number.isFinite(minutes) ? minutes : null,
-      quotaEstimate: quota.quotaEstimate || null,
-      capacityCents: window.LiquidPool.capacityOf(quota),
-      capacityEstimated: true,
-    });
-  };
-  codexQuotaWindows(d.codex)
-    .forEach((quota, index) => addCodexPool(quota, `slot-${index}`));
   for (const quota of claudeQuotaWindows(d.claude)) {
-    const reset = quota.expired ? "已重置 · 等待新采样" : quota.resetsAt ? `${quota.resetEstimated === false ? "" : "约 "}${formatQuotaReset(quota.resetsAt)}` : "重置时间待推算";
-    addPool(`claude-window-${quota.windowMinutes}`, `Claude · ${quota.name}`, quota.usedPercent, quota.percentRemaining, reset, 0, quota.speedUsage, {
-      source: "claude",
-      windowMinutes: quota.windowMinutes,
-      quotaEstimate: quota.quotaEstimate || null,
-      capacityCents: window.LiquidPool.capacityOf(quota),
-      capacityEstimated: true,
-    });
+    addPool(`claude-window-${quota.windowMinutes}`, `Claude · ${quota.name}`, quota,
+      claudeQuotaTiming(quota), 0, "claude");
   }
-  for (const quota of d.devin?.quota?.windows || []) {
-    if (quota.expired) continue;
-    addPool(`devin-window-${quota.windowMinutes}`, `Devin · ${quota.name}`, quota.usedPercent, quota.percentRemaining,
-      `${formatQuotaReset(quota.resetsAt) || "重置时间未知"}${d.devin.subscription?.cached ? " · 缓存" : ""}`, 2, null,
-      { source: "devin", windowMinutes: quota.windowMinutes, capacityCents: null, capacityLabel: "订阅额度 · 美元容量未知" });
-  }
-  for (const quota of d.kimi?.quota?.windows || []) {
-    if (quota.expired) continue;
-    addPool(quota.id, `Kimi Code · ${quota.name}`, quota.usedPercent, quota.percentRemaining,
-      `${formatQuotaReset(quota.resetsAt) || "重置时间未知"}${d.kimi.subscription?.cached ? " · 缓存" : ""}`, 2, null,
-      { source: "kimi", windowMinutes: quota.windowMinutes, capacityCents: null, capacityLabel: "订阅额度 · 美元容量未知" });
+  for (const source of ["devin", "kimi", "antigravity", "zcode"]) {
+    for (const quota of d[source]?.quota?.windows || []) {
+      const id = source === "devin" ? `devin-window-${quota.windowMinutes}` : quota.id;
+      const detail = source === "zcode"
+        ? [zcodeQuotaAmount(quota), zcodeQuotaTiming(quota)].filter(Boolean).join(" · ")
+        : formatQuotaReset(quota.resetsAt) || "重置时间未知";
+      const cached = d[source].subscription?.cached || quota.cached ? " · 缓存" : "";
+      addPool(id, `${sourceName(source)} · ${quota.name}`, quota, detail + cached, 2, source);
+    }
   }
   return pools;
 }
@@ -309,27 +271,9 @@ function claudeQuotaWindows(claude) {
 }
 
 function usagePools(d) {
-  const regular = quotaPools(d).filter((pool) => pool.source !== "codex" && pool.source !== "claude");
-  const thirdParty = regular.find((pool) => pool.id === "cursor-api");
-  if (thirdParty) {
-    thirdParty.name = "Cursor 三方模型池";
-    thirdParty.capacityCents = Number(d?.otherModels?.quotaEstimate?.inferredTotalCents) || thirdParty.capacityCents;
-    thirdParty.capacityEstimated = true;
-  }
-  const codex = window.LiquidPool.codexPool(
-    codexQuotaWindows(d?.codex),
-    d?.codex?.quotaEquivalent?.inferredTotalCents,
-    d?.codex?.monthlyQuota,
-    d?.codex?.quota?.shortLimit
-  );
-  if (codex) regular.push(codex);
-  const claudeWindows = claudeQuotaWindows(d?.claude);
-  const claude = window.LiquidPool.codexPool(claudeWindows, null, null,
-    claudeWindows.some((quota) => quota.windowMinutes === 300) ? "present" : "unknown",
-    { id: "claude-combined", source: "claude", label: "Claude" });
-  if (claude) regular.push(claude);
-  const scales = window.LiquidPool.sizeScales(regular);
-  return regular.map((pool, index) => ({ ...pool, sizeScale: scales[index] }));
+  const pools = quotaPools(d);
+  const scales = window.LiquidPool.sizeScales(pools);
+  return pools.map((pool, index) => ({ ...pool, sizeScale: scales[index] }));
 }
 
 function orbPools(d, displayMode = settings.orbDisplayMode) {
@@ -354,9 +298,8 @@ function quotaInsightsForDisplay(d) {
     const minutes = Number(quota.windowMinutes);
     const id = Number.isFinite(minutes) && minutes > 0 ? `codex-${minutes}` : `codex-${quota.slot || index}`;
     const existing = byId.get(id);
-    const usedPercent = Number.isFinite(Number(quota.usedPercent))
-      ? Number(quota.usedPercent)
-      : Math.max(0, 100 - (Number(quota.percentRemaining) || 100));
+    const remainingPercent = window.OfficialQuota.remaining(quota);
+    const usedPercent = remainingPercent == null ? null : 100 - remainingPercent;
     const label = minutes <= 360
       ? "Codex 5 小时"
       : minutes >= 6 * 24 * 60
@@ -368,11 +311,9 @@ function quotaInsightsForDisplay(d) {
       id,
       label,
       usedPercent,
-      remainingPercent: Number.isFinite(Number(quota.percentRemaining))
-        ? Number(quota.percentRemaining)
-        : Math.max(0, 100 - usedPercent),
-      resetsAt: Number.isFinite(Number(quota.resetsAt)) ? Number(quota.resetsAt) : null,
-      forecast: existing && !existing.pending
+      remainingPercent,
+      resetsAt: finiteOrNull(quota.resetsAt),
+      forecast: existing && !existing.pending && remainingPercent != null && existing.remainingPercent != null && Math.abs(remainingPercent - existing.remainingPercent) < .01
         ? existing.forecast
         : { status: "unknown", exhaustionAt: null },
       pending: false,
@@ -389,6 +330,8 @@ function quotaInsightsForDisplay(d) {
 
 function selectedQuotaPool(pools) {
   // A missing/expired Kimi window remains an unknown Kimi selection.
+  if (String(settings.orbPool).startsWith("antigravity-")) return pools.find(pool => pool.id === settings.orbPool);
+  if (String(settings.orbPool).startsWith("zcode-")) return pools.find(pool => pool.id === settings.orbPool);
   if (String(settings.orbPool).startsWith("kimi-")) return pools.find(pool => pool.id === settings.orbPool);
   return pools.find((pool) => pool.id === settings.orbPool)
     || (String(settings.orbPool).startsWith("codex-") ? pools.find((pool) => pool.source === "codex") : null)
@@ -401,49 +344,97 @@ function currentTankShape() {
   return window.LiquidPool.normalizeTankShape(settings.orbPoolShape);
 }
 
+function officialCombinedPools(pools) {
+  return pools.filter((pool) => pool.capacityCents > 0 && pool.remainingCents != null);
+}
+
 function poolViewCombined() {
-  return settings.orbDisplayMode === "pool" && Boolean(settings.orbPoolCombined);
+  return settings.orbDisplayMode === "pool" && Boolean(settings.orbPoolCombined)
+    && officialCombinedPools(quotaPools(snapshot.data)).length > 0;
 }
 
 function liquidCapacityText(pool) {
-  if (pool?.capacityLabel) return pool.capacityLabel;
-  if (!pool?.capacityCents) return "容量待估算";
-  return `${pool.capacityEstimated ? "估算容量 " : "容量 "}${formatUsd(pool.capacityCents)}`;
+  return pool?.capacityCents > 0 ? `官方容量 ${formatUsd(pool.capacityCents)}` : "额度百分比";
 }
 
-function liquidPath(ctx, width, height, levelPercent, time, phase, amplitude) {
+function liquidSurfacePoints(width, height, levelPercent, time, phase, amplitude, back = false) {
   const padding = 3;
   const usableHeight = height - padding * 2;
   const baseline = height - padding - usableHeight * window.LiquidPool.clamp(levelPercent) / 100;
-  ctx.beginPath();
+  const points = [];
   for (let index = 0; index < LIQUID_NODES; index += 1) {
     const progress = index / (LIQUID_NODES - 1);
     const x = progress * width;
-    const ambient = reducedMotion() ? 0 : Math.sin(progress * Math.PI * 3.2 + time * 0.0028 + phase) * amplitude;
-    const y = baseline + liquidState.wave[index] * (0.62 + amplitude * 0.12) + ambient;
-    if (!index) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
+    const freq = back ? 2.6 : 3.2;
+    const speed = back ? -0.0021 : 0.0028;
+    const ambient = reducedMotion() ? 0 : Math.sin(progress * Math.PI * freq + time * speed + phase + (back ? 1.4 : 0)) * amplitude * (back ? 0.85 : 1);
+    const waveOffset = back ? -liquidState.wave[index] * 0.35 : liquidState.wave[index] * (0.62 + amplitude * 0.12);
+    points.push([x, baseline + waveOffset + ambient]);
   }
-  ctx.lineTo(width, height);
-  ctx.lineTo(0, height);
-  ctx.closePath();
+  return points;
+}
+
+function traceLiquidWave(ctx, points, width, height, closeBody = true) {
+  ctx.beginPath();
+  for (let index = 0; index < points.length; index += 1) {
+    const [x, y] = points[index];
+    if (!index) ctx.moveTo(x, y);
+    else {
+      const [px, py] = points[index - 1];
+      ctx.quadraticCurveTo(px, py, (px + x) / 2, (py + y) / 2);
+    }
+  }
+  const [lx, ly] = points[points.length - 1];
+  ctx.lineTo(lx, ly);
+  if (closeBody) {
+    ctx.lineTo(width, height);
+    ctx.lineTo(0, height);
+    ctx.closePath();
+  }
 }
 
 function liquidFill(ctx, width, height, level, time, options) {
   if (level <= 0.01) return;
-  liquidPath(ctx, width, height, level, time, options.phase, options.amplitude);
+  // Subtle translucent back-wave for depth parallax
+  if (!reducedMotion()) {
+    const backPoints = liquidSurfacePoints(width, height, level, time, options.phase, options.amplitude, true);
+    ctx.save();
+    traceLiquidWave(ctx, backPoints, width, height, true);
+    ctx.globalAlpha = 0.32;
+    ctx.fillStyle = options.top;
+    ctx.fill();
+    ctx.restore();
+  }
+  const points = liquidSurfacePoints(width, height, level, time, options.phase, options.amplitude, false);
+  traceLiquidWave(ctx, points, width, height, true);
   const gradient = ctx.createLinearGradient(0, 0, 0, height);
   gradient.addColorStop(0, options.top);
   gradient.addColorStop(1, options.bottom);
   ctx.fillStyle = gradient;
   ctx.fill();
+  // Curved specular meniscus highlight following the real wave spline
   ctx.save();
-  liquidPath(ctx, width, height, level, time, options.phase, options.amplitude);
-  ctx.clip();
-  ctx.globalAlpha = 0.28;
-  ctx.fillStyle = "#ffffff";
-  const surface = height - 3 - (height - 6) * window.LiquidPool.clamp(level) / 100;
-  ctx.fillRect(0, surface - 1, width, 1.3);
+  traceLiquidWave(ctx, points, width, height, false);
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.44)";
+  ctx.lineWidth = 1.4;
+  ctx.lineCap = "round";
+  ctx.stroke();
+  // Subtle ambient rising micro-bubbles inside the liquid body
+  if (!reducedMotion() && level > 14) {
+    const topY = height - 3 - (height - 6) * window.LiquidPool.clamp(level) / 100;
+    const span = Math.max(8, height - topY - 4);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.22)";
+    for (let b = 0; b < 3; b += 1) {
+      const cycle = ((time * (0.00018 + b * 0.00005) + b * 0.37 + options.phase * 0.13) % 1);
+      const bx = width * (0.24 + b * 0.26) + Math.sin(time * 0.0018 + b * 2.1) * 3.5;
+      const by = height - 4 - cycle * span;
+      const br = 0.9 + (b % 2) * 0.55;
+      ctx.globalAlpha = Math.sin(cycle * Math.PI) * 0.35;
+      ctx.beginPath();
+      ctx.arc(bx, by, br, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
   ctx.restore();
 }
 
@@ -643,12 +634,13 @@ function recordLiquidSnapshot(next, animate = true) {
   if (animate && liquidPoolBaseline.size && settings.orbMode && settings.orbDisplayMode === "pool") {
     for (const pool of pools) {
       const previous = liquidPoolBaseline.get(pool.id);
-      const spend = window.LiquidPool.refreshSpend(previous, pool);
-      if (!spend) continue;
+      if (pool.remainingCents == null || previous?.remainingCents == null || previous.resetsAt !== pool.resetsAt) continue;
+      const amountCents = previous.remainingCents - pool.remainingCents;
+      if (!(amountCents > 0)) continue;
       pendingLiquidEffects.set(pool.id, {
         id: pool.id,
-        amountCents: spend.amountCents,
-        levelDelta: spend.levelDelta,
+        amountCents,
+        levelDelta: Math.max(0, previous.remaining - pool.remaining),
         at: snapshotAt,
       });
     }
@@ -715,19 +707,15 @@ function renderOrbShapeSwitch() {
   });
 }
 
-function renderUsagePoolGallery(pools) {
+function renderUsagePoolGallery(pools, tank) {
   const gallery = $("orbPoolGallery");
   const shape = currentTankShape();
-  const combined = poolViewCombined();
-  const tank = combined ? window.LiquidPool.combinedTank(pools) : null;
+  const combined = Boolean(tank);
   const signature = JSON.stringify({
     combined,
     shape,
     pools: (combined ? [tank] : pools).map((pool) => [
-      pool.id, pool.remaining, pool.shortRemaining, pool.weeklyRemaining, pool.weeklyOnlyRemaining,
-      pool.capacityCents, pool.shortCapacityCents, pool.sizeScale,
-      pool.shortLimit, pool.monthly?.currentEnd, pool.monthly?.futureResetCount, pool.monthly?.unknownCents, pool.monthly?.immediateKnown,
-      pool.monthly?.cycles?.map((cycle) => [cycle.startAt, cycle.endAt, cycle.resetAt, cycle.planType, cycle.interrupted, cycle.knownUsedCents, cycle.unpricedCount, cycle.previousMonthUsedCents, cycle.previousMonthUsageKnown]),
+      pool.id, pool.remaining, pool.detail, pool.capacityCents, pool.sizeScale,
       pool.layers?.map((layer) => [layer.id, layer.name, layer.level, layer.remainingCents]),
     ]),
   });
@@ -745,41 +733,11 @@ function renderUsagePoolGallery(pools) {
 }
 
 function renderUsagePoolCard(pool, shape) {
-  const displayedRemaining = pool.monthly ? pool.monthlyRemaining : pool.windowed ? pool.shortRemaining : pool.remaining;
-  const pct = pool.precision === 2 ? formatCursorPct(displayedRemaining) : formatPct(displayedRemaining);
+  const remaining = formatRemainingPct(pool.remaining);
   const scale = Number(pool.sizeScale) > 0 ? Number(pool.sizeScale) : 1;
-  const month = pool.monthly;
-  const currentLabel = month?.shortLimit === "absent" ? "本周可用" : month?.shortLimit === "present" ? "5h 可用" : "当前可用";
-  const currentCapacity = month?.shortLimit === "absent" ? month.weeklyCapacityCents : month?.shortCapacityCents;
-  const currentPercent = month?.immediateKnown
-    ? month.immediateCents === 0 ? 0 : currentCapacity > 0 ? window.LiquidPool.clamp(month.immediateCents / currentCapacity * 100) : null
-    : null;
-  const currentValue = currentPercent == null ? "待确认" : month.shortLimit === "absent"
-    ? formatPct(pool.weeklyRemaining) : `${currentPercent > 0 ? "≈" : ""}${formatCursorPct(currentPercent)}`;
-  const monthlyHistory = (month?.cycles || []).filter((cycle) => cycle.state === "completed").map((cycle) => {
-    const date = (at) => new Date(at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-    return `${date(cycle.startAt)}–${date(cycle.endAt)}${cycle.planType ? ` · ${cycle.planType === "prolite" ? "Pro 5×" : cycle.planType}` : ""}${cycle.interrupted ? "（提前重置）" : ""}${cycle.startAt < month.startAt ? "（本月部分）" : ""}：${cycle.usedCents == null
-      ? `已知消耗 ≈${formatUsd(cycle.knownUsedCents || 0)}；${cycle.unpricedCount ? `最后额度快照之后仍有 ${cycle.unpricedCount} 条记录未计价` : "缺少历史依据"}，其余无法区分已用和未用`
-      : `已用 ≈${formatUsd(cycle.usedCents)}，过期未用 ≈${formatUsd(cycle.unusedCents)}`}`;
-  }).join("\n");
-  const carryNote = month?.cycles?.some((cycle) => cycle.startAt < month.startAt)
-    ? `\n月初跨月周已扣除上月已知消耗 ≈${formatUsd(month.previousMonthUsedCents || 0)}${month.previousMonthUsageKnown ? "。" : "；上月记录不完整，扣减仍可能不足。"}` : "";
-  const resetNote = month?.cycles?.some((cycle) => cycle.interrupted)
-    ? "\n已按实际提前重置分段；旧周期容量按该周期记录估算，未沿用新套餐容量。" : "";
-  const monthlyNote = month ? `自然月，计入 ${month.cycleCount} 个相交周周期；后续 ${month.futureResetCount} 次周重置。${carryNote}${resetNote}\n当前可用：${month.immediateKnown ? formatUsd(month.immediateCents) : "待估算"}；本周剩余 ${formatPct(pool.weeklyRemaining)}。${month.shortLimit === "absent" ? "当前服务端未设置 5h 窗口，按周额度判断可用量。" : month.shortLimit === "present" ? `5h 剩余 ${formatCursorPct(pool.shortRemaining)}。` : "5h 限制信息尚不完整。"}\n月总量和历史用量均为估算。紫色为过期或提前重置时未用；灰色为缺少可覆盖的额度快照或后续记录未计价，无法区分已用和未用，不计入可用额度。${monthlyHistory ? `\n${monthlyHistory}` : ""}` : "";
-  const codexLegend = month
-    ? ""
-    : pool.windowed && pool.shortLimit !== "absent"
-    ? `<div class="usage-pool-legend"><span><i class="immediate"></i>5 小时可用 ${escapeHtml(formatCursorPct(pool.shortRemaining))}</span><span><i class="weekly"></i>仅周池可用 ${escapeHtml(formatPct(pool.weeklyOnlyRemaining))}</span></div>`
-    : "";
-  const capacity = month
-    ? `${new Date(month.startAt).getMonth() + 1}月总容量 ≈${formatUsd(month.capacityCents)} ⓘ`
-    : pool.windowed && pool.shortLimit !== "absent"
-    ? `7天 ${pool.source === "claude" ? "≈" : ""}${formatUsd(pool.capacityCents)} · 5小时 ${pool.source === "claude" ? "≈" : ""}${formatUsd(pool.shortCapacityCents)}`
-    : liquidCapacityText(pool);
-  return `<article class="usage-pool-card${month ? " has-monthly" : ""}" data-usage-pool="${escapeHtml(pool.id)}">
+  return `<article class="usage-pool-card" data-usage-pool="${escapeHtml(pool.id)}">
     <div class="usage-pool-slot">
-      <div class="usage-pool-tank${pool.windowed ? " codex" : ""}" data-tank-shape="${escapeHtml(shape)}" data-tank-scale="${scale.toFixed(4)}" role="meter" aria-label="${escapeHtml(pool.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Number(displayedRemaining).toFixed(2)}">
+      <div class="usage-pool-tank" data-tank-shape="${escapeHtml(shape)}" data-tank-scale="${scale.toFixed(4)}" role="meter" aria-label="${escapeHtml(pool.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Number(pool.remaining).toFixed(2)}">
         <span class="usage-pool-glass" aria-hidden="true"></span>
         <canvas class="usage-liquid" data-pool-id="${escapeHtml(pool.id)}" aria-hidden="true"></canvas>
         <i class="orb-drain" aria-hidden="true"></i>
@@ -788,10 +746,8 @@ function renderUsagePoolCard(pool, shape) {
     </div>
     <div class="usage-pool-info">
       <b>${escapeHtml(pool.name)}</b>
-      <strong>${escapeHtml(month ? formatCursorPct(pool.monthlyRemaining) : pct)}<small>${month ? " 月内待用" : pool.windowed ? pool.shortLimit === "absent" ? " 本周可用" : " 5小时可用" : " 可用"}</small></strong>
-      ${month ? `<span class="pool-current-availability" title="${escapeHtml(month.shortLimit === "absent" ? "当前周周期剩余可用额度占本周总容量的比例" : "当前可用额度占 5h 总容量的比例，同时受本周剩余额度限制；不含未来周期")}"><i aria-hidden="true"></i><span>${currentLabel}</span><b>${escapeHtml(currentValue)}</b></span>` : ""}
-      <span class="pool-detail-hint" title="${escapeHtml(monthlyNote || capacity)}">${escapeHtml(capacity)}</span>
-      ${codexLegend}
+      <strong>${remaining}<small> 剩余</small></strong>
+      <span>${escapeHtml(pool.detail)}</span>
     </div>
   </article>`;
 }
@@ -800,7 +756,7 @@ function renderCombinedPoolCard(tank, shape) {
   const pct = formatCursorPct(tank.remaining);
   const legend = `<div class="usage-pool-legend combined-legend">${tank.layers.map((layer) => {
     const amount = formatUsd(layer.remainingCents);
-    const names = { "cursor-models": "模型", "cursor-api": "三方", "codex-future": "后续周", "codex-weekly": "本周", "codex-immediate": "可用", "codex-expired": "过期未用", "codex-unknown": "记录不足" };
+    const names = { "cursor-models": "模型", "cursor-api": "三方" };
     return `<span class="pool-detail-hint" title="${escapeHtml(`${layer.name} · ${formatPct(layer.share)} · ${amount}`)}"><i data-tone="${escapeHtml(layer.tone)}"></i>${escapeHtml(names[layer.tone] || layer.name)}</span>`;
   }).join("")}</div>`;
   return `<article class="usage-pool-card combined" data-usage-pool="${escapeHtml(tank.id)}">
@@ -814,11 +770,8 @@ function renderCombinedPoolCard(tank, shape) {
     </div>
     <div class="usage-pool-info">
       <b>${escapeHtml(tank.name)}</b>
-      <strong>${escapeHtml(pct)}<small>${tank.hasMonthly ? " 合计待用" : " 合计可用"}</small></strong>
+      <strong>${escapeHtml(pct)}<small> 可用</small></strong>
       <span>${escapeHtml(liquidCapacityText(tank))}</span>
-      ${snapshot.data?.kimi ? "<span>Kimi Code 美元容量未知，额度请查看独立池</span>" : ""}
-      ${snapshot.data?.devin ? "<span>Devin 美元容量未知，额度请查看独立池</span>" : ""}
-      ${snapshot.data?.subscriptionKind === "x-subscription" ? "<span>X 周池金额按已采集 Cursor 模型等值与服务端比例反推；仅作估算参考</span>" : ""}
       ${legend}
     </div>
   </article>`;
@@ -829,18 +782,21 @@ function renderOrb(d) {
   const displayMode = ["quota", "speed", "pool"].includes(settings.orbDisplayMode) ? settings.orbDisplayMode : "quota";
   if (displayMode !== "pool") stopLiquidAnimation();
   const pools = orbPools(d, displayMode);
+  const officialPools = displayMode === "pool" ? officialCombinedPools(pools) : [];
+  const tank = settings.orbPoolCombined && officialPools.length ? window.LiquidPool.combinedTank(officialPools) : null;
   const poolCaption = document.querySelector(".orb-footer-pool");
-  if (poolCaption) poolCaption.textContent = pools.some((pool) => pool.monthly)
-    ? "青色可用 · 蓝色待重置 · 紫色过期未用" : "容器大小表示容量 · 水位表示可用";
-  const selected = selectedQuotaPool(pools);
+  if (poolCaption) poolCaption.textContent = "水位表示官方剩余额度";
+  const selected = displayMode === "pool" ? pools[0] : selectedQuotaPool(pools);
   const ring = $("orbRing");
   renderOrbResets(d);
   renderOrbShapeSwitch();
   document.body.dataset.tankShape = currentTankShape();
   const combinedBtn = $("orbCombinedBtn");
   if (combinedBtn) {
-    combinedBtn.classList.toggle("active", poolViewCombined());
-    combinedBtn.setAttribute("aria-pressed", poolViewCombined() ? "true" : "false");
+    combinedBtn.disabled = !officialPools.length;
+    combinedBtn.title = officialPools.length ? "合计有官方金额的额度" : "暂无可合计的官方额度金额";
+    combinedBtn.classList.toggle("active", Boolean(tank));
+    combinedBtn.setAttribute("aria-pressed", String(Boolean(tank)));
   }
   document.querySelectorAll("[data-orb-display]").forEach((button) => {
     button.classList.toggle("active", button.dataset.orbDisplay === displayMode);
@@ -849,7 +805,7 @@ function renderOrb(d) {
   $("orbRefreshBtn").classList.toggle("spinning", Boolean(snapshot.loading));
   $("orbPrevBtn").disabled = displayMode === "pool" || pools.length < 2;
   $("orbNextBtn").disabled = displayMode === "pool" || pools.length < 2;
-  if (displayMode === "pool") renderUsagePoolGallery(pools);
+  if (displayMode === "pool") renderUsagePoolGallery(pools, tank);
   if (!selected) {
     stopLiquidAnimation();
     pendingLiquidEffects.clear();
@@ -863,9 +819,11 @@ function renderOrb(d) {
     $("orbPercent").textContent = "—";
     $("orbValueLabel").textContent = displayMode === "pool" ? "可用" : "已用";
     $("orbCapacity").textContent = "";
+    const antigravitySelected = String(settings.orbPool).startsWith("antigravity-");
+    const zcodeSelected = String(settings.orbPool).startsWith("zcode-");
     const kimiSelected = String(settings.orbPool).startsWith("kimi-");
-    $("orbPoolName").textContent = kimiSelected ? "Kimi Code" : snapshot.loading ? "正在同步" : "暂无额度";
-    $("orbPoolDetail").textContent = kimiSelected ? d?.kimi?.subscription?.error || "额度未知或已重置，等待新采样" : snapshot.error || "等待可用额度池";
+    $("orbPoolName").textContent = antigravitySelected ? "Antigravity" : zcodeSelected ? "ZCode" : kimiSelected ? "Kimi Code" : snapshot.loading ? "正在同步" : "暂无额度";
+    $("orbPoolDetail").textContent = antigravitySelected ? String(settings.orbPool).startsWith("antigravity-model-") ? "旧逐模型额度已停用，请选择官方共享组" : d?.antigravity?.subscription?.error || "额度未知，等待本机官方客户端采样" : zcodeSelected ? d?.zcode?.subscription?.error || "额度未知或已重置，等待新采样" : kimiSelected ? d?.kimi?.subscription?.error || "额度未知或已重置，等待新采样" : snapshot.error || "等待可用额度池";
     return;
   }
   const pct = (value) => selected.precision === 2 ? formatCursorPct(value) : formatPct(value);
@@ -883,7 +841,7 @@ function renderOrb(d) {
   ring.style.setProperty("--orb-normal-end", `${normalEnd.toFixed(3)}%`);
   ring.style.setProperty("--orb-fast-end", `${fastEnd.toFixed(3)}%`);
   ring.style.setProperty("--orb-used-end", `${selected.used.toFixed(3)}%`);
-  ring.className = `orb-ring ${displayMode}-mode${displayMode === "speed" && fastPoints > 0.001 ? " has-fast" : ""}${displayMode === "pool" && selected.windowed ? " codex-pool" : ""}`;
+  ring.className = `orb-ring ${displayMode}-mode${displayMode === "speed" && fastPoints > 0.001 ? " has-fast" : ""}`;
   const meterValue = displayMode === "pool" ? selected.remaining : selected.used;
   ring.setAttribute("aria-valuenow", Number(meterValue).toFixed(1));
   ring.setAttribute("aria-valuetext", `${selected.name}${displayMode === "pool" ? "可用" : "已用"}${formatPct(meterValue)}`);
@@ -893,15 +851,11 @@ function renderOrb(d) {
   $("orbPoolName").textContent = selected.name;
   $("orbPoolDetail").textContent = displayMode === "speed"
     ? `${unknownPoints > 0.01 ? `未知 ${pct(unknownPoints)} · ` : ""}普通 ${pct(normalPoints)} · Fast ${pct(fastPoints)}`
-    : displayMode === "pool"
-      ? selected.windowed
-        ? `青色 5 小时可用 ${pct(selected.remaining)} · 蓝色仅周池 ${pct(selected.weeklyOnlyRemaining)}`
-        : `水位 ${pct(selected.remaining)} · ${liquidCapacityText(selected)}`
-      : `剩余 ${pct(selected.remaining)} · ${selected.detail}`;
+    : `剩余 ${pct(selected.remaining)} · ${selected.detail}`;
   if (displayMode === "pool") {
-    const liquidConfigs = poolViewCombined() ? [window.LiquidPool.combinedTank(pools)] : pools;
+    const liquidConfigs = tank ? [tank] : pools;
     ensureLiquidAnimation(liquidConfigs);
-    if (poolViewCombined()) {
+    if (tank) {
       const merged = [...pendingLiquidEffects.values()].reduce((total, effect) => ({
         id: "usage-combined",
         amountCents: total.amountCents + effect.amountCents,
@@ -913,6 +867,7 @@ function renderOrb(d) {
     }
     pendingLiquidEffects.clear();
   }
+  scheduleGliderSync();
 }
 
 function changeOrbPool(direction) {
@@ -926,18 +881,21 @@ function changeOrbPool(direction) {
   renderOrb(snapshot.data);
 }
 
-const OVERVIEW_SOURCES = ["cursor", "codex", "claude", "devin", "kimi", "deepseek"];
-const OVERVIEW_BRAND_ICONS = { cursor: "cursor", codex: "openai", claude: "anthropic", devin: "devin", kimi: "kimi", deepseek: "deepseek" };
-const OVERVIEW_CARD_IDS = { cursor: "cursorPool", codex: "codexPool", claude: "claudePool", devin: "devinPool", kimi: "kimiPool", deepseek: "deepseekPool" };
+const OVERVIEW_SOURCES = ["cursor", "codex", "claude", "devin", "kimi", "deepseek", "zcode", "antigravity"];
+const OVERVIEW_BRAND_ICONS = { cursor: "cursor", codex: "openai", claude: "anthropic", devin: "devin", kimi: "kimi", antigravity: "antigravity", zcode: "zcode", deepseek: "deepseek" };
+const OVERVIEW_CARD_IDS = { cursor: "cursorPool", codex: "codexPool", claude: "claudePool", devin: "devinPool", kimi: "kimiPool", antigravity: "antigravityPool", zcode: "zcodePool", deepseek: "deepseekPool" };
 const OVERVIEW_MISSING_HINTS = {
   cursor: "Cursor 当前额度暂不可用",
   codex: "未找到可读取的 Codex 本机会话",
   claude: "未找到可读取的 Claude Code 本机会话",
+  antigravity: "请运行并登录本机 Antigravity，仅读取官方客户端本地状态；支持 ANTIGRAVITY_HOME、ANTIGRAVITY_APP_DATA 和 ANTIGRAVITY_BINARY。",
+  zcode: "未找到 ZCode 数据，请先登录本机 ZCode；支持 ZCODE_HOME、ZCODE_DATA_BASE_DIR、ZCODE_SESSIONS_DB、ZCODE_USAGE_CREDENTIALS_FILE。",
   kimi: "未找到 Kimi Code 数据，请先登录本机 Kimi Code；支持 KIMI_CODE_HOME、KIMI_SESSIONS_DIR、KIMI_USAGE_CREDENTIALS_FILE。",
   devin: "未找到 Devin 数据，请先登录本机 Devin CLI；支持 DEVIN_HOME、DEVIN_SESSIONS_DB 与 DEVIN_USAGE_CREDENTIALS_FILE。",
   deepseek: "未找到 DeepSeek Harness 数据。默认读取 ~/.dsh；支持 DSH_HOME、DSH_SESSIONS_DIR 与 DEEPSEEK_API_KEY。",
 };
-const OVERVIEW_SHORT_NAMES = { cursor: "Cursor", codex: "Codex", claude: "Claude", devin: "Devin", kimi: "Kimi Code", deepseek: "DeepSeek" };
+const OVERVIEW_SHORT_NAMES = { cursor: "Cursor", codex: "Codex", claude: "Claude", devin: "Devin", kimi: "Kimi Code", antigravity: "Antigravity", zcode: "ZCode", deepseek: "DeepSeek" };
+const overviewProviders = { cursor: overviewCursor, codex: overviewCodex, claude: overviewClaude, devin: overviewDevin, kimi: overviewKimi, deepseek: overviewDeepseek, zcode: overviewZCode, antigravity: overviewAntigravity };
 const overviewExpanded = new Set();
 let overviewHtml = "";
 
@@ -972,17 +930,19 @@ function overviewGroup(title, rows, extra = "") {
   return `<section class="ov-group">${title ? `<h4>${escapeHtml(title)}</h4>` : ""}${body ? `<dl>${body}</dl>` : ""}${extra}</section>`;
 }
 
-function overviewNotes(...notes) {
-  const items = notes.filter(Boolean);
-  return items.length ? `<div class="ov-notes">${items.map((note) => `<p>${escapeHtml(note)}</p>`).join("")}</div>` : "";
-}
-
-function overviewCostParts(costs) {
-  const value = costs || {};
-  const parts = [["输入", value.inputCostCents], ["写缓存", value.cacheWriteCostCents], ["读缓存", value.cacheReadCostCents], ["输出", value.outputCostCents]];
-  if (value.unallocatedCostCents) parts.push(["未拆分", value.unallocatedCostCents]);
-  if (value.reviewCostCents) parts.push(["自动审批", value.reviewCostCents]);
-  return `<div class="ov-parts">${parts.map(([label, cents]) => `<span>${label}<b>${formatUsd(cents)}</b></span>`).join("")}</div>`;
+function overviewMetering(d, source, tokens, quotaSource, extra = []) {
+  const month = d.sources?.[source]?.trends?.month || [];
+  const costs = source === "cursor" ? d.costs?.all30Equivalent : d[source]?.costs?.month ?? d[source]?.costs?.d30;
+  const cents = costs?.pricedEvents > 0 ? costs.equivalentCostCents
+    : month.some((item) => item.pricedEquivalentCostCents != null) ? trendSum(month, "pricedEquivalentCostCents") : null;
+  const total = tokens ?? (month.length ? trendSum(month, "total") : null);
+  const equivalent = cents == null ? (total > 0 ? "未计价" : "—") : formatUsd(cents);
+  return overviewGroup("", [
+    overviewKv("近 30 天 Token", overviewTokens(total), source === "cursor" ? "用量含所有已采集账号。额度对应当前登录账号。" : ""),
+    overviewKv("近 30 天 API 费用", equivalent, "仅统计已计价记录"),
+    overviewKv("额度来源", escapeHtml(quotaSource)),
+    ...extra,
+  ]);
 }
 
 function overviewRing(remaining) {
@@ -994,10 +954,8 @@ function overviewRing(remaining) {
 }
 
 function overviewWindowHtml(w) {
-  const raw = w.state ? null : finiteOrNull(w.remaining);
-  const remaining = raw == null ? null : Math.min(100, Math.max(0, raw));
-  const used = finiteOrNull(w.used) ?? (remaining == null ? null : 100 - remaining);
-  const tone = remaining == null ? "unknown" : toneClass(used);
+  const remaining = window.OfficialQuota.remaining(w.quota);
+  const tone = remaining == null ? "unknown" : toneClass(100 - remaining);
   const atRisk = remaining != null && w.insight?.forecast?.status === "exhaust";
   const title = [w.title, w.sub, w.insight && forecastText(w.insight)].filter(Boolean).join(" · ");
   return `<div class="ov-window ${tone}${atRisk ? " at-risk" : ""}" title="${escapeHtml(title)}">
@@ -1005,6 +963,7 @@ function overviewWindowHtml(w) {
     <div class="ov-window-copy">
       <span>${escapeHtml(w.label)}</span>
       <b>${remaining == null ? "—" : formatRemainingPct(remaining)}${remaining == null ? "" : "<small>剩余</small>"}</b>
+      ${w.amount ? `<small class="ov-token-amount">${escapeHtml(w.amount)}</small>` : ''}
       <small>${escapeHtml(w.sub || "")}</small>
       ${atRisk ? `<em>${escapeHtml(forecastText(w.insight))}</em>` : ""}
     </div>
@@ -1014,15 +973,17 @@ function overviewWindowHtml(w) {
 function overviewSourceHtml(item) {
   const open = overviewExpanded.has(item.source);
   const id = OVERVIEW_CARD_IDS[item.source];
+  const action = windowState.fullscreen ? `查看 ${item.name} 供应商详情` : `展开或收起 ${item.name} 明细`;
+  const expansion = windowState.fullscreen ? "" : ` aria-expanded="${open}" aria-controls="${id}Detail"`;
   return `<article class="ov-source ${item.source}${open ? " open" : ""}" id="${id}">
-    <button type="button" class="ov-source-head" data-ov-toggle="${item.source}" aria-expanded="${open}" aria-controls="${id}Detail" title="展开或收起 ${escapeHtml(item.name)} 明细">
+    <button type="button" class="ov-source-head" data-ov-toggle="${item.source}"${expansion} title="${escapeHtml(action)}">
       ${overviewLogo(item.source)}
       <span class="ov-source-title"><b><span class="ov-name">${escapeHtml(item.name)}</span><span class="ov-name-short">${escapeHtml(OVERVIEW_SHORT_NAMES[item.source])}</span>${(item.chips || []).join("")}</b><small>${escapeHtml(item.sub || "")}</small></span>
       <span class="ov-head-metric"><b>${item.metric}</b><small>${escapeHtml(item.metricLabel || "今日 Token")}</small></span>
       <svg class="ov-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
     </button>
     <div class="ov-windows">${item.body}</div>
-    <div class="ov-detail" id="${id}Detail">${item.detail}</div>
+    <div class="ov-detail" id="${id}Detail"><div class="ov-detail-inner">${item.detail}</div></div>
   </article>`;
 }
 
@@ -1043,102 +1004,54 @@ function overviewCursor(d) {
   const models = d.cursorModels;
   const other = d.otherModels;
   if (!models && !other) return null;
-  const modelsQuota = shared ? models?.equivalentQuota || {} : models?.quotaEstimate || {};
-  const modelsCost = models?.apiEquivalent || {};
-  const otherQuota = other?.quotaEstimate || {};
-  const otherCost = other?.apiEquivalent || {};
-  const included = other?.includedCents || {};
-  const modelsInsight = overviewInsight(d, "cursor-models", "cursor");
-  const otherInsight = overviewInsight(d, "cursor-api", "cursor");
-  const poolWindow = (pool, label, sub, insight) => pool && !pool.expired && !(pool.resetsAt && pool.resetsAt <= Date.now())
-    ? { label, used: pool.percentUsed, remaining: finiteOrNull(pool.percentRemaining) ?? (finiteOrNull(pool.percentUsed) == null ? null : 100 - Number(pool.percentUsed)), sub, insight, title: `${label} · ${pool.hint || ""}` }
-    : { label, state: "unknown", sub: "暂不可用" };
-  const windows = [
-    poolWindow(models, shared ? "共享周额度" : "Cursor 模型", `${shared ? "模型等值" : "已用"} ${formatUsd(modelsQuota.usedCents)} / ${modelsQuota.inferredTotalCents == null ? "待反推" : `${shared ? "≈" : ""}${formatUsd(modelsQuota.inferredTotalCents)}`}${shared && modelsQuota.stale ? " · 上次估算" : ""}`, modelsInsight),
-    ...(!shared ? [poolWindow(other, "三方模型", `已计 ${formatUsd(included.used)} / ${formatUsd(included.limit ?? otherQuota.packageTotalCents)}`, otherInsight)] : []),
-  ];
-  const totals = d.costs?.all30Equivalent || {};
-  const detail = overviewGroup("Cursor 累计 · 所有已采集账号", [
-    overviewKv("今日总 Token", overviewTokens(d.tokens?.today?.total)),
-    overviewKv("近 30 天总 Token", overviewTokens(d.tokens?.d30?.total)),
-    overviewKv("近 30 天模型美元等值", formatUsd(totals.equivalentCostCents)),
-    overviewKv("近 30 天已采集请求", formatInteger(d.eventCount)),
-  ], overviewNotes("请求、模型、趋势、小票和导出累计包含新旧账号历史；下方额度只表示当前登录账号，不能跨账号相加。")) + [
-    models ? overviewGroup(`当前账号 · ${shared ? "共享周额度" : "Cursor 模型"} · ${models.hint || "Grok / Composer"}`, [
-      overviewKv(shared ? "模型等值已用 / 反推周额度" : "已用 / 套餐额度", `${formatUsd(modelsQuota.usedCents)} <em>/ ${modelsQuota.inferredTotalCents == null ? "待反推" : `${shared ? "≈" : ""}${formatUsd(modelsQuota.inferredTotalCents)}`}</em>`),
-      overviewKv(shared ? "等效剩余额度（估算）" : "剩余额度", `${shared && modelsQuota.inferredRemainingCents != null ? "≈" : ""}${formatUsd(modelsQuota.inferredRemainingCents)}`),
-      overviewKv("本周期 API 等效", formatUsd(modelsCost.equivalentCostCents)),
-      shared && overviewKv("本周期 Cursor 实际计费", d.usageStatus?.available === false ? "—" : formatUsd(d.costs?.cycleCents)),
-      shared && overviewKv("服务端原始额度账本", `${formatUsd(models.quotaEstimate?.usedCents)} <em>/ ${formatUsd(models.quotaEstimate?.packageTotalCents)}</em>`),
-      overviewKv("总 Token / 有效", `${formatTokens(models.tokens?.total)} <em>/ ${formatTokens(models.tokens?.effective)}</em>`),
-      modelsInsight && overviewKv("耗尽预测", escapeHtml(forecastText(modelsInsight))),
-    ], overviewCostParts(modelsCost) + overviewNotes(models.message,
-      shared ? `等效周额度 = 本周已采集 Included Cursor 模型等值 ÷ 服务端已用比例；金额按官方模型价格反推，百分比和重置仍来自服务端。估算假设共享池消耗来自已采集的 Cursor 请求；其它产品、其它设备、模型组合或速度变化会影响结果。三方模型使用额外 credits，实际计费独立展示。${modelsQuota.unknownFastCount ? "未知速度暂按普通价，确认 Fast 后反推金额会更新。" : ""}${modelsQuota.estimateStatus === "other-shared-product-usage" ? "本周发现其它产品共享用量，等效总额暂无法反推。" : ""}${modelsQuota.stale ? `金额保留上次估算，采样 ${formatDateTime(modelsQuota.sampledAt)}。` : ""}` : "",
-      d.usageStatus?.error ? `${d.usageStatus.error} · 账单原采样 ${d.usageStatus.sampledAt ? formatDateTime(d.usageStatus.sampledAt) : "尚未成功"}` : "")) : "",
-    shared ? overviewGroup("额外用量 · 服务端月汇总", [
-      overviewKv("额外用量已计", formatUsd(d.onDemand?.usedCents)),
-      overviewKv("credits 已用", formatUsd(d.onDemand?.creditsUsedCents)),
-      overviewKv("月度额外用量上限", formatUsd(d.onDemand?.limitCents)),
-      overviewKv("预付 credits 余额", "—"),
-    ], overviewNotes("月汇总是账号级数据，可能包含 Grok 等其它产品；当前未采集预付余额，未设置的上限保持未知。")) : "",
-    other ? overviewGroup(`三方模型 · ${other.hint || "Claude / GPT 等"}`, [
-      overviewKv("官方已计 / 套餐额度", `${formatUsd(included.used)} <em>/ ${formatUsd(included.limit ?? otherQuota.packageTotalCents)}</em>`),
-      overviewKv("第三方模型 API 等效", formatUsd(otherCost.equivalentCostCents)),
-      overviewKv(`按 ${formatCursorPct(other.percentUsed)} 反推池总额`, formatUsd(otherQuota.inferredTotalCents)),
-      overviewKv("总 Token / 有效", `${formatTokens(other.tokens?.total)} <em>/ ${formatTokens(other.tokens?.effective)}</em>`),
-      otherInsight && overviewKv("耗尽预测", escapeHtml(forecastText(otherInsight))),
-    ], overviewCostParts(otherCost) + overviewNotes(d.onDemand?.enabled ? `按需已用 ${formatUsd(d.onDemand.usedCents)}${d.onDemand.limitCents != null ? ` · 上限 ${formatUsd(d.onDemand.limitCents)}` : ""}` : "")) : "",
-  ].join("");
-  const reset = formatQuotaReset(models?.resetsAt ?? (shared ? null : d.billingCycleEnd));
+  const cycleEnd = shared ? null : d.billingCycleEnd;
+  const entry = (quota, label, insight) => {
+    const resetsAt = quota?.resetsAt ?? cycleEnd;
+    return {
+      label, quota: quota && { ...quota, resetsAt },
+      sub: !quota ? "暂不可用" : quota.expired || (resetsAt != null && resetsAt <= Date.now())
+        ? "已重置 · 等待同步" : formatQuotaReset(resetsAt) || "重置时间未知",
+      insight: overviewInsight(d, insight, "cursor"),
+    };
+  };
+  const windows = [entry(models, shared ? "共享周额度" : "Cursor 模型", "cursor-models")];
+  if (!shared) windows.push(entry(other, "三方模型", "cursor-api"));
+  const billed = d.usageStatus?.available && finiteOrNull(d.costs?.cycleCents) != null
+    ? [overviewKv("本周期实际计费", formatUsd(d.costs.cycleCents))] : [];
   return {
-    source: "cursor", name: "Cursor", sub: [d.planName, reset || (shared ? "周重置时间未知" : "账单周期")].filter(Boolean).join(" · "),
+    source: "cursor", name: "Cursor", sub: [d.planName, "服务端额度"].filter(Boolean).join(" · "),
     chips: overviewStatusChips(d.sourceStatus?.cursor, d.usageStatus?.error ? [overviewChip("账单滞后", "warning", d.usageStatus.error)] : []),
     metric: overviewTokens(d.tokens?.today?.total),
-    body: windows.map(overviewWindowHtml).join(""), detail,
+    body: windows.map(overviewWindowHtml).join(""),
+    detail: overviewMetering(d, "cursor", d.tokens?.d30?.total, "Cursor 服务端", billed),
   };
 }
 
 function overviewCodex(d) {
   const codex = d.codex;
   if (!codex) return null;
-  const windows = codexQuotaWindows(codex);
   const insights = quotaInsightsForDisplay(d);
   const pending = insights.filter((item) => item.pending && String(item.id).startsWith("codex-"));
-  const cost = codex.apiEquivalent || {};
-  const rows = windows.map((quota) => {
-    const used = Math.min(100, Math.max(0, Number(quota.usedPercent) || 0));
-    return {
-      quota,
-      label: quota.name || (quota.windowMinutes ? `${quota.windowMinutes} 分钟额度` : "额度窗口"),
-      used,
-      remaining: finiteOrNull(quota.percentRemaining) ?? Math.max(0, 100 - used),
-      sub: quota.expired ? "已重置 · 等待新请求同步" : formatQuotaReset(quota.resetsAt) || "等待重置时间",
-      insight: insights.find((item) => item.id === `codex-${Number(quota.windowMinutes)}`),
-    };
-  });
-  const cells = rows.concat(pending.map((insight) => ({ label: insight.label.replace(/^Codex\s*/, ""), state: "pending", sub: "保留窗口 · 等待下次响应同步" })));
-  const windowGroups = rows.map((row) => {
-    const estimate = row.quota.quotaEstimate;
-    return overviewGroup(row.label, [
-      estimate?.estimateStatus === "local-dollar-usage"
-        && overviewKv("按累计美元消耗剩余", `${formatUsd(estimate.inferredRemainingCents)} <em>/ ${formatUsd(estimate.inferredTotalCents)}</em>`),
-      overviewKv("耗尽预测", escapeHtml(forecastText(row.insight))),
-    ]);
-  }).join("");
-  const detail = windowGroups + overviewGroup("本周期", [
-    overviewKv("短周期总 Token / 有效", `${formatTokens(codex.tokens?.period?.total)} <em>/ ${formatTokens(codex.tokens?.period?.effective)}</em>`),
-    overviewKv("本周期本地成本（假设价格）", formatUsdRange(cost.equivalentCostLowCents, cost.equivalentCostHighCents)),
-  ], overviewCostParts(cost) + overviewNotes(
-    "Pro5x 周额度按 $500、Plus 按 $100；非官方金额。自动审批每完整 turn $0.01，输入／缓存／输出均按假设价，未知 Fast 按普通。余额按官方百分比折算，与本地累计成本分别展示。",
-    `${codex.periodLabel || "当前周期"} · ${formatInteger(codex.eventCount)} 次 · tier：服务端 ${formatInteger(codex.tierEvidence?.response)} / 本地 ${formatInteger(codex.tierEvidence?.local)} / 未知 ${formatInteger(codex.tierEvidence?.unknown)} · ${formatInteger(codex.files)} 个本地会话文件`,
-  ));
+  const rows = codexQuotaWindows(codex).map((quota) => ({
+    quota,
+    label: quota.name || (quota.windowMinutes ? `${quota.windowMinutes} 分钟额度` : "额度窗口"),
+    sub: quota.expired ? "已重置 · 等待同步" : formatQuotaReset(quota.resetsAt) || "重置时间未知",
+    insight: insights.find((item) => item.id === `codex-${Number(quota.windowMinutes)}`),
+  }));
+  const cells = rows.concat(pending.map((insight) => ({ label: insight.label.replace(/^Codex\s*/, ""), sub: "等待 Agent 返回额度" })));
   return {
-    source: "codex", name: "Codex", sub: `${codex.planName || "Codex"} · 周额度按累计美元消耗计算`,
+    source: "codex", name: "Codex", sub: `${codex.planName || "套餐未知"} · Agent 额度`,
     chips: overviewStatusChips(d.sourceStatus?.codex),
     metric: overviewTokens(codex.tokens?.today?.total),
     body: cells.length ? cells.map(overviewWindowHtml).join("") : `<p class="ov-empty">当前套餐额度窗口暂不可用</p>`,
-    detail,
+    detail: overviewMetering(d, "codex", null, "Codex Agent"),
   };
+}
+
+function claudeQuotaTiming(quota) {
+  if (quota.expired) return "已重置 · 等待新采样";
+  if (!quota.resetsAt) return "重置时间未知";
+  return `${quota.resetEstimated === false ? "" : "约 "}${formatQuotaReset(quota.resetsAt)}`;
 }
 
 function overviewClaude(d) {
@@ -1146,59 +1059,20 @@ function overviewClaude(d) {
   if (!claude) return null;
   const quota = claude.quota;
   const windows = claudeQuotaWindows(claude);
-  const insights = quotaInsightsForDisplay(d);
-  const costs = claude.costs || {};
-  const rows = windows.map((window) => {
-    const used = Math.min(100, Math.max(0, Number(window.usedPercent) || 0));
-    const range = window.resetEstimated !== false && window.resetsLow && window.resetsHigh
-      ? `推算重置区间 ${formatQuotaReset(window.resetsLow).replace(/ 重置$/, "")} – ${formatQuotaReset(window.resetsHigh)}` : "";
-    return {
-      window, used, label: window.name, remaining: Math.max(0, 100 - used),
-      sub: window.expired ? "已重置 · 等待新采样"
-        : window.resetsAt ? `${window.resetEstimated === false ? "" : "约 "}${formatQuotaReset(window.resetsAt)}` : "重置时间待推算",
-      title: range,
-      insight: insights.find((item) => item.id === `claude-${Number(window.windowMinutes)}`),
-    };
-  });
-  const windowGroups = rows.map((row) => {
-    const estimate = row.window.quotaEstimate || {};
-    return overviewGroup(row.label, [
-      overviewKv("剩余 / 容量（拟合）", estimate.inferredTotalCents
-        ? `≈${formatUsd(estimate.inferredRemainingCents)} <em>/ ${formatUsd(estimate.inferredTotalCents)}（${formatUsd(estimate.inferredTotalLowCents)}–${formatUsd(estimate.inferredTotalHighCents)}）</em>`
-        : "<em>数据不足，继续采样中</em>", "按本机 Claude Code 花费与额度变化拟合，已剔除混入其他来源用量的时段"),
-      estimate.localPercent != null && estimate.otherPercent != null && !row.window.expired
-        && overviewKv("本机 Claude Code / 其他来源", `≈${formatPct(Math.min(row.used, estimate.localPercent))} <em>/ ≈${formatPct(estimate.otherPercent)}</em>`, "其他来源：Cowork、claude.ai 网页、其他设备等；按拟合容量推算"),
-      overviewKv("耗尽预测", escapeHtml(forecastText(row.insight))),
-      row.title && overviewKv("推算重置区间", escapeHtml(row.title.replace(/^推算重置区间 /, ""))),
-      overviewKv("采样", escapeHtml(`${row.window.source === "statusline" ? "Claude Code 状态栏" : "桌面版采样"} · ${timeAgo(row.window.sampledAt)}${row.window.stale ? " · 数据可能滞后" : ""}`)),
-    ]);
-  }).join("");
-  const fit = quota?.fit || {};
-  const quotaNote = windows.length
-    ? `额度为整个账号的用量（含 Cowork、网页、其他设备），按各窗口最新观测显示。Claude Code 状态栏随会话返回额度及官方重置时间；桌面版每 15 分钟采样，重置时间为推算。空闲或未触发状态栏时不会获得新的状态栏观测。美元容量为拟合：近 ${formatInteger(fit.lookbackDays)} 天、${formatInteger(fit.intervals)} 个采样区间，剔除 ${formatInteger(fit.excludedIntervals)} 个混入其他来源的区间。${quota.stale ? `最近采样 ${timeAgo(quota.sampledAt)}，等待来源更新` : `最近采样 ${timeAgo(quota.sampledAt)}`}。`
-    : "";
-  const emptyReason = quota?.readError ? `读取失败：${quota.readError}` : "等待 Claude Code 状态栏返回额度，或 Claude 桌面版写入采样";
-  const extraChips = [];
-  if (quota?.readError) extraChips.push(overviewChip("读取失败", "danger", quota.readError));
-  else if (quota?.stale) extraChips.push(overviewChip("采样滞后", "warning", `最近采样 ${timeAgo(quota.sampledAt)}，等待来源更新`));
-  const detail = windowGroups
-    + overviewGroup("本机花费（API 标价等效）", [
-      overviewKv("今日", `${formatUsd(costs.today?.equivalentCostCents)} <em>· ${formatTokens(claude.tokens?.today?.total)} Token · 有效 ${formatTokens(claude.tokens?.today?.effective)} · ${formatInteger(claude.requests?.today)} 次</em>`),
-      overviewKv("近 5 小时", `${formatUsd(costs.h5?.equivalentCostCents)} <em>· ${formatTokens(claude.tokens?.h5?.total)} Token</em>`),
-      overviewKv("近 7 天", `${formatUsd(costs.d7?.equivalentCostCents)} <em>· ${formatInteger(claude.requests?.d7)} 次</em>`),
-      overviewKv("近 30 天", formatUsd(costs.d30?.equivalentCostCents)),
-    ], overviewCostParts(costs.d7) + overviewNotes(
-      quotaNote,
-      "金额为 API 标价等效；Pro／Max 订阅不按此扣费，仅用于和额度百分比对照拟合。",
-      `${formatInteger(claude.files)} 个本地会话文件（含子代理） · 计价覆盖 ${formatPct(costs.d30?.coveragePercent ?? 100)}`,
-    ));
+  const origin = (window) => window.source === "statusline" ? "Claude Code 状态栏" : "Claude 桌面版";
+  const rows = windows.map((window) => ({
+    quota: window, label: window.name, sub: claudeQuotaTiming(window), title: origin(window),
+    insight: overviewInsight(d, `claude-${Number(window.windowMinutes)}`),
+  }));
+  const chips = [];
+  if (quota?.readError) chips.push(overviewChip("读取失败", "danger", quota.readError));
+  else if (quota?.stale) chips.push(overviewChip("采样滞后", "warning", `最近采样 ${timeAgo(quota.sampledAt)}`));
   return {
-    source: "claude", name: "Claude Code", sub: "本机会话 · 按 Anthropic 官方标价估算",
-    chips: overviewStatusChips(d.sourceStatus?.claude, extraChips),
+    source: "claude", name: "Claude Code", sub: "本机会话 · 账号额度",
+    chips: overviewStatusChips(d.sourceStatus?.claude, chips),
     metric: overviewTokens(claude.tokens?.today?.total),
-    body: rows.length ? rows.map(overviewWindowHtml).join("")
-      : `<p class="ov-empty" title="${escapeHtml(quota?.file || "")}">尚无 Claude 额度采样；${escapeHtml(emptyReason)}</p>`,
-    detail,
+    body: rows.length ? rows.map(overviewWindowHtml).join("") : `<p class="ov-empty">等待 Claude 状态栏或桌面版返回额度</p>`,
+    detail: overviewMetering(d, "claude", claude.tokens?.d30?.total, [...new Set(windows.map(origin))].join(" / ") || "待采样"),
   };
 }
 
@@ -1207,29 +1081,18 @@ function overviewDevin(d) {
   if (!devin) return null;
   const subscription = devin.subscription || {};
   const windows = (devin.quota?.windows || []).map((w) => ({
-    label: w.name, used: w.usedPercent, remaining: w.percentRemaining,
-    state: w.expired ? "expired" : null,
+    quota: w, label: w.name,
     sub: w.expired ? "已重置 · 等待新采样" : formatQuotaReset(w.resetsAt) || "重置时间未知",
     insight: overviewInsight(d, `devin-${w.windowMinutes}`),
   }));
   const error = subscription.error || devin.scanErrors?.[0];
   const chips = overviewStatusChips(d.sourceStatus?.devin?.ok === false ? d.sourceStatus.devin : { cached: subscription.cached },
     error ? [overviewChip("异常", "danger", error)] : []);
-  const detail = overviewGroup("", [
-    overviewKv("今日 Token", `${formatTokens(devin.tokens?.today?.total)} <em>· ${formatInteger(devin.requests?.today)} 次</em>`),
-    overviewKv("近 30 天 Token", formatTokens(devin.tokens?.month?.total)),
-    overviewKv("近 30 天 API 等值估算", formatUsd(devin.costs?.month?.equivalentCostCents)),
-    ...Object.entries(subscription.credits || {}).map(([key, value]) => overviewKv(devinCreditLabel(key), value === -1 ? "不限 / 不按 credits 计费" : formatInteger(value))),
-  ], overviewNotes(
-    "额度包含整个账号；Token 来自本机 CLI。SWE-2 按官方原价展示等值费用，免费活动期间水位遵循服务端实际扣费，恢复收费后自动跟随。其他缺少单价的模型保持未计价；速度证据缺失时显示未知。",
-    `${subscription.sampledAt ? `额度采样 ${formatDateTime(subscription.sampledAt)}${subscription.cached ? " · 缓存" : ""}` : "额度待同步"} · 计价覆盖 ${formatPct(devin.costs?.month?.coveragePercent ?? 100)}`,
-    error,
-  ));
   return {
-    source: "devin", name: "Devin", sub: `${devin.planName || "Devin"} · 账户订阅额度`, chips,
+    source: "devin", name: "Devin", sub: `${devin.planName || "套餐未知"} · 账户订阅额度`, chips,
     metric: overviewTokens(devin.tokens?.today?.total),
     body: windows.length ? windows.map(overviewWindowHtml).join("") : `<p class="ov-empty">额度待同步</p>`,
-    detail,
+    detail: overviewMetering(d, "devin", devin.tokens?.month?.total, "Devin 服务端"),
   };
 }
 
@@ -1238,28 +1101,76 @@ function overviewKimi(d) {
   if (!kimi) return null;
   const subscription = kimi.subscription || {};
   const windows = (kimi.quota?.windows || []).map((w) => ({
-    label: w.name, used: w.usedPercent, remaining: w.percentRemaining,
-    state: w.expired ? "expired" : null,
+    quota: w, label: w.name,
     sub: w.expired ? "已重置 · 等待新采样" : formatQuotaReset(w.resetsAt) || "重置时间未知",
     insight: overviewInsight(d, w.id),
   }));
   const error = subscription.error || kimi.scanErrors?.[0];
   const chips = overviewStatusChips(d.sourceStatus?.kimi?.ok === false ? d.sourceStatus.kimi : { cached: subscription.cached },
     error ? [overviewChip("异常", "danger", error)] : []);
-  const detail = overviewGroup("", [
-    overviewKv("今日 Token", `${formatTokens(kimi.tokens?.today?.total)} <em>· ${formatInteger(kimi.requests?.today)} 次</em>`),
-    overviewKv("近 30 天 Token", formatTokens(kimi.tokens?.month?.total)),
-    overviewKv("近 30 天 API 等值估算", kimi.costs?.month?.pricedEvents > 0 ? formatUsd(kimi.costs.month.equivalentCostCents) : "未计价"),
-  ], overviewNotes(
-    "额度来自 Kimi 官方服务端，包含整个账号；Token 仅统计本机有用量证据的请求。K3.1 Pro、K3、K2.7 Code、K2.6 及已核实的高速型号按官方 API 原价等值估算，合计仅含已计价请求；K2.8 Preview 或未知费率保持未计价。实际账单与美元额度容量未知，不按模型等值反推订阅扣减。",
-    `${subscription.sampledAt ? `额度采样 ${formatDateTime(subscription.sampledAt)}${subscription.cached ? " · 缓存" : ""}` : "额度待同步"} · 计价覆盖 ${formatPct(kimi.costs?.month?.coveragePercent ?? 100)}`,
-    error,
-  ));
   return {
-    source: "kimi", name: "Kimi Code", sub: `${kimi.planName || "Kimi Code"} · 账户订阅额度`, chips,
+    source: "kimi", name: "Kimi Code", sub: `${kimi.planName || "套餐未知"} · 账户订阅额度`, chips,
     metric: overviewTokens(kimi.tokens?.today?.total),
     body: windows.length ? windows.map(overviewWindowHtml).join("") : `<p class="ov-empty">额度待同步</p>`,
-    detail,
+    detail: overviewMetering(d, "kimi", kimi.tokens?.month?.total, "Kimi 服务端"),
+  };
+}
+function zcodeQuotaAmount(w) {
+  if (w.kind !== 'token-bucket') return '';
+  if (w.notStarted) return '尚未生效';
+  if (w.expired || w.inactive) return '已到期或暂不可用';
+  const value = n => n == null ? '—' : formatInteger(n);
+  return `${value(w.remainingTokens)} / ${value(w.totalTokens)} Token`
+    + (w.availableTokens != null && w.availableTokens !== w.remainingTokens ? ` · 可用 ${value(w.availableTokens)}` : '')
+    + (w.reservedTokens > 0 ? ` · 预占 ${value(w.reservedTokens)}` : '');
+}
+function zcodeQuotaTiming(w) {
+  if (w.notStarted) return w.startsAt ? `${formatDateTime(w.startsAt)} 生效` : '生效时间待确认';
+  if (w.expired) return '已到期 · 等待新采样';
+  if (w.kind === 'token-bucket') return `${w.period === 'daily' ? '每日额度 · 下次刷新' : '到期'} ${w.resetsAt ? formatDateTime(w.resetsAt) : '时间未知'}`;
+  return formatQuotaReset(w.resetsAt) || '重置时间未知';
+}
+const ANTIGRAVITY_USAGE_NOTE = "Antigravity 按官方 API 价格统计用量费用。输入不含缓存，输出含思考。型号或缓存写入费率未知的请求显示未计价。";
+function overviewAntigravity(d) {
+  const provider = d.antigravity;
+  if (!provider) return null;
+  const groups = new Map();
+  for (const quota of provider.quota?.windows || []) {
+    const group = quota.group || "官方订阅额度";
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(overviewWindowHtml({
+      quota, label: quota.windowName || quota.name,
+      sub: quota.inactive ? "官方已停用" : quota.expired ? "已重置 · 等待采样" : formatQuotaReset(quota.resetsAt) || "重置时间未知",
+    }));
+  }
+  const body = [...groups].map(([group, windows]) => `<section class="ov-quota-group"><h4>${escapeHtml(group)}</h4><div class="ov-quota-group-windows">${windows.join("")}</div></section>`).join("");
+  return {
+    source: "antigravity", name: "Antigravity", sub: `${provider.planName || "套餐未知"} · 共享订阅额度`,
+    chips: overviewStatusChips(d.sourceStatus?.antigravity || { cached: provider.subscription?.cached }),
+    metric: overviewTokens(provider.tokens?.today?.total),
+    body: body || `<p class="ov-empty">官方共享额度待同步</p>`,
+    detail: overviewMetering(d, "antigravity", provider.tokens?.month?.total, "Antigravity 官方客户端"),
+  };
+}
+
+function overviewZCode(d) {
+  const zcode = d.zcode;
+  if (!zcode) return null;
+  const subscription = zcode.subscription || {};
+  const windows = (zcode.quota?.windows || []).map((w) => ({
+    quota: w, label: w.name,
+    amount: zcodeQuotaAmount(w),
+    sub: `${zcodeQuotaTiming(w)}${w.cached ? " · 缓存" : ""}`,
+    insight: overviewInsight(d, w.id),
+  }));
+  const error = subscription.error || zcode.scanErrors?.[0];
+  const chips = overviewStatusChips(d.sourceStatus?.zcode?.ok === false ? d.sourceStatus.zcode : { cached: subscription.cached },
+    error ? [overviewChip("异常", "danger", error)] : subscription.warnings?.length ? [overviewChip("部分额度待同步", "warning", subscription.warnings.join("；"))] : []);
+  return {
+    source: "zcode", name: "ZCode", sub: `${zcode.planName || "套餐未知"} · 账户权益`, chips,
+    metric: overviewTokens(zcode.tokens?.today?.total),
+    body: windows.length ? windows.map(overviewWindowHtml).join("") : `<p class="ov-empty">额度未知 · 等待官方采样</p>`,
+    detail: overviewMetering(d, "zcode", zcode.tokens?.month?.total, "ZCode 服务端"),
   };
 }
 
@@ -1279,17 +1190,9 @@ function overviewDeepseek(d) {
       </div>
       <button type="button" class="ov-link" data-ov-balance="${escapeHtml(balance.currency)}" title="在水位页查看 ${escapeHtml(balance.currency)} 余额趋势">趋势</button>
     </div>`).join("") : `<p class="ov-empty">${escapeHtml(wallet?.error || "账户余额待同步")}</p>`;
-  const history = deepseek.historyImport;
-  const detail = overviewGroup("", [
-    overviewKv("今日 Token", `${formatTokens(deepseek.tokens?.today?.total)} <em>· ${formatInteger(deepseek.requests?.today)} 次</em>`),
-    overviewKv("近 30 天 Token", formatTokens(deepseek.tokens?.month?.total)),
-    history && overviewKv("已补官方历史", `${formatInteger(history.requests)} 次 <em>· ${formatTokens(history.tokens)} Token${(history.costs || []).map((cost) => ` · 实际消费 ${formatBalance(cost.amount, cost.currency)}`).join("")}</em>`),
-  ], overviewNotes(
-    `${wallet?.sampledAt ? `余额采样 ${formatDateTime(wallet.sampledAt)} · ` : ""}${formatInteger(deepseek.files)} 个本机会话文件`,
-    wallet?.error,
-    deepseek.scanErrors?.[0],
-    `${history ? "历史 Token 来自官方账户日汇总，包含其他客户端调用；已覆盖日期不重复累计本机 Harness 记录。" : "Token 来自本机 Harness；余额包含整个账户的消费与充值。"}水位页可按日、周、月、年查看余额变化。`,
-  ));
+  const costs = deepseek.historyImport?.costs || [];
+  const detail = overviewMetering(d, "deepseek", deepseek.tokens?.month?.total, "DeepSeek 官方钱包", costs.length
+    ? [overviewKv("已导入账单实付", costs.map((cost) => formatBalance(cost.amount, cost.currency)).join(" · "))] : []);
   return {
     source: "deepseek", name: "DeepSeek Harness", sub: "API 按量计费 · 账户余额", chips,
     metric: overviewTokens(deepseek.tokens?.today?.total), body, detail,
@@ -1305,7 +1208,7 @@ function overviewHeroHtml(d) {
   const hour = d.combined?.tokens?.h1 || {};
   const all = d.sources?.all;
   const series = Array.isArray(all?.trends?.day) ? all.trends.day : [];
-  const costKnown = series.length > 0 && all?.costAvailable !== false;
+  const costKnown = series.some((bucket) => bucket.pricedEquivalentCostCents != null);
   const coverage = Number(all?.costCoveragePercent);
   const partial = costKnown && Number.isFinite(coverage) && coverage < 100;
   const now = Date.now();
@@ -1335,8 +1238,8 @@ function overviewHeroHtml(d) {
         <strong>${formatTokens(today.total)}</strong>
       </div>
       <div class="ov-hero-cost"${partial ? ` title="部分请求缺少单价，未计入；30 天计价覆盖 ${formatPct(coverage)}"` : ""}>
-        <span>今日美元等效</span>
-        <b>${costKnown ? `${partial ? "≈" : ""}${formatUsd(trendSum(series, "equivalentCostCents"))}` : "—"}</b>
+        <span>今日 API 费用</span>
+        <b>${costKnown ? `${partial ? "≈" : ""}${formatUsd(trendSum(series, "pricedEquivalentCostCents"))}` : "—"}</b>
       </div>
     </div>
     <div class="ov-hero-stats">
@@ -1352,9 +1255,60 @@ function overviewHeroHtml(d) {
   </section>`;
 }
 
-function overviewRecentHtml(d) {
-  const last = d.combined?.lastEvent || d.lastEvent;
-  if (!last) return `<p class="ov-recent ov-empty">本周期还没有可显示的用量事件</p>`;
+const ACTIVITY_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+function activityTooltipFields(day) {
+  const date = new Date(day.start);
+  const used = day.total > 0;
+  return {
+    date: `${date.getMonth() + 1}月${date.getDate()}日 ${ACTIVITY_WEEKDAYS[date.getDay()]}`,
+    total: formatTokens(used ? day.total : 0),
+    count: formatInteger(day.count),
+    empty: used ? "0" : "1",
+  };
+}
+
+function rememberActivity(activity) {
+  activityByDay = new Map();
+  for (const week of activity?.weeks || []) {
+    for (const day of week.days || []) if (!day.future) activityByDay.set(String(day.start), day);
+  }
+}
+
+function overviewActivityHtml(activity) {
+  if (!activity?.weeks?.length) return "";
+  rememberActivity(activity);
+  const summary = `有用量 ${formatInteger(activity.activeDays)} 天 · 最高 ${formatTokens(activity.peak)} · 深浅只比较这 53 周`;
+  const months = activity.weeks.map((week) => `<span>${escapeHtml(week.label || "")}</span>`).join("");
+  const weekdayMarks = ["一", "", "三", "", "五", "", ""];
+  const cells = activity.weeks.flatMap((week) => week.days).map((day) => {
+    if (day.future) return `<i class="ov-heat-cell pad"></i>`;
+    const tip = activityTooltipFields(day);
+    return `<i class="ov-heat-cell lv${Number(day.level) || 0}${day.today ? " today" : ""}" data-heat-day="${day.start}" data-heat-date="${escapeHtml(tip.date)}" data-heat-total="${escapeHtml(tip.total)}" data-heat-count="${escapeHtml(tip.count)}" data-heat-empty="${tip.empty}"></i>`;
+  }).join("");
+  return `<section class="ov-heat" aria-label="近 53 周每日总 Token，合计 ${formatTokens(activity.total)}。${escapeHtml(summary)}">
+    <div class="ov-heat-head">
+      <span>每日 Token<small>近 53 周 · 周一至周日 · 含缓存</small></span>
+      <b>${formatTokens(activity.total)}</b>
+    </div>
+    <div class="ov-heat-plot" aria-hidden="true">
+      <div class="ov-heat-months">${months}</div>
+      <div class="ov-heat-wdays">${weekdayMarks.map((mark) => `<span>${mark}</span>`).join("")}</div>
+      <div class="ov-heat-grid">${cells}</div>
+    </div>
+    <div class="ov-heat-foot">
+      <p class="ov-heat-detail" data-summary="${escapeHtml(summary)}">${escapeHtml(summary)}</p>
+      <span class="ov-heat-legend" aria-hidden="true"><span>少</span><i class="lv0"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i><i class="lv4"></i><span>多</span></span>
+    </div>
+    <div class="ov-heat-switches">
+      <label title="按小票的模型顺序：供应商名称、版本从新到旧、同代档位从强到弱"><input type="checkbox" role="switch" data-heat-toggle="sort"${settings.heatModelSort ? " checked" : ""}>模型名排序</label>
+      <label title="按官方 API 价格显示费用。没有可核验价格的请求显示未计价"><input type="checkbox" role="switch" data-heat-toggle="dollar"${settings.heatDollar ? " checked" : ""}>API 费用</label>
+    </div>
+  </section>`;
+}
+
+function overviewRecentHtml(last, empty = "本周期还没有可显示的用量事件") {
+  if (!last) return `<p class="ov-recent ov-empty">${escapeHtml(empty)}</p>`;
   const tokens = last.tokens || {};
   const parts = [
     ["input", "输入", Number(tokens.input) || 0, null],
@@ -1371,17 +1325,25 @@ function overviewRecentHtml(d) {
     offset += width;
     return rect;
   }).join("") : "";
+  const allInput = parts[0][2] + parts[1][2] + parts[2][2];
+  const hitRate = allInput > 0 ? formatPct((parts[2][2] / allInput) * 100) : "—";
   return `<section class="ov-recent" aria-label="最近一次调用">
     <div class="ov-recent-head">
       ${overviewLogo(last.source || "cursor")}
       <span class="ov-source-title"><b>${escapeHtml(window.ModelDisplay.format(last))}</b><small>${sourceName(last.source)} · ${escapeHtml(timeAgo(last.at))}</small></span>
-      <span class="ov-head-metric"><b>${last.equivalentCostCents == null ? "—" : formatUsd(last.equivalentCostCents)}</b><small>${last.equivalentCostCents == null ? "价格不可用" : "美元等效"}</small></span>
+      <span class="ov-head-metric"><b>${last.equivalentCostCents == null ? "—" : formatUsd(last.equivalentCostCents)}</b><small>${last.equivalentCostCents == null ? "价格不可用" : "API 费用"}</small></span>
     </div>
-    <svg class="ov-share ov-composition" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true">${bar}</svg>
-    <div class="ov-share-legend ov-composition-legend">
-      <span class="total">总<b>${formatTokens(total)}</b></span>
-      <span class="total">有效<b>${formatTokens(effective)}</b></span>
-      ${parts.map(([key, label, value, cents]) => `<span class="${key}"><i></i>${label}<b>${formatTokens(value)}</b>${cents == null ? "" : `<em>${formatUsd(cents)}</em>`}</span>`).join("")}
+    <div class="ov-recent-kpis" aria-hidden="true">
+      <div class="ov-recent-kpi"><span>本次总 Token</span><b>${formatTokens(total)}</b><em>有效 ${formatTokens(effective)}</em></div>
+      <div class="ov-recent-kpi"><span>缓存命中率</span><b>${hitRate}</b><em>读缓存 ${formatTokens(parts[2][2])}</em></div>
+    </div>
+    <div>
+      <svg class="ov-share ov-composition" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true">${bar}</svg>
+      <div class="ov-share-legend ov-composition-legend">
+        <span class="total">总<b>${formatTokens(total)}</b></span>
+        <span class="total">有效<b>${formatTokens(effective)}</b></span>
+        ${parts.map(([key, label, value, cents]) => `<span class="${key}"><i></i>${label}<b>${formatTokens(value)}</b>${cents == null ? "" : `<em>${formatUsd(cents)}</em>`}</span>`).join("")}
+      </div>
     </div>
   </section>`;
 }
@@ -1389,9 +1351,15 @@ function overviewRecentHtml(d) {
 function renderOverview(d) {
   renderVerification(d?.verification);
   if (!d) return;
-  const items = [overviewCursor(d), overviewCodex(d), overviewClaude(d), overviewDevin(d), overviewKimi(d), overviewDeepseek(d)];
+  const source = currentProvider();
+  if (source) {
+    updateOverview(providerOverviewHtml(d, source));
+    return;
+  }
+  const items = OVERVIEW_SOURCES.map((source) => overviewProviders[source](d));
   const missing = OVERVIEW_SOURCES.filter((_source, index) => !items[index]);
   const html = `${overviewHeroHtml(d)}
+    ${overviewActivityHtml(d.activity)}
     <h3 class="ov-label ov-label-quota">额度与余额<small>点击卡片查看明细</small></h3>
     <div class="ov-sources">
       ${items.filter(Boolean).map(overviewSourceHtml).join("")}
@@ -1399,10 +1367,65 @@ function renderOverview(d) {
         `<div>${overviewLogo(source)}<span><b>${escapeHtml(sourceName(source))}</b><small>${escapeHtml(OVERVIEW_MISSING_HINTS[source])}</small></span></div>`).join("")}</section>` : ""}
     </div>
     <h3 class="ov-label ov-label-recent">最近一次调用</h3>
-    ${overviewRecentHtml(d)}`;
-  if (html === overviewHtml) return;
-  overviewHtml = html;
-  $("overviewRoot").innerHTML = html;
+    ${overviewRecentHtml(d.combined?.lastEvent || d.lastEvent)}`;
+  updateOverview(html);
+}
+
+function updateOverview(html) {
+  const animate = viewEntrance("overview", JSON.stringify([currentProvider() || "all", Boolean(windowState.fullscreen), Boolean(settings.compact)]));
+  if (html !== overviewHtml) {
+    overviewHtml = html;
+    $("overviewRoot").classList.toggle("ov-animate", animate);
+    $("overviewRoot").innerHTML = html;
+  } else if (animate) {
+    const root = $("overviewRoot");
+    root.classList.remove("ov-animate");
+    void root.offsetWidth;
+    root.classList.add("ov-animate");
+  }
+}
+
+function providerPanelHeader(title, tab, action) {
+  return `<div class="provider-panel-head"><h3>${title}</h3><button type="button" data-provider-view="${tab}">${action}<span aria-hidden="true">›</span></button></div>`;
+}
+
+function providerOverviewHtml(d, source) {
+  const item = overviewProviders[source](d);
+  const usage = d.sources?.[source];
+  const day = usage?.trends?.day || [];
+  const week = usage?.trends?.week || [];
+  const hasUsage = Boolean(item || usage?.eventCount);
+  const costKnown = week.some((bucket) => bucket.pricedEquivalentCostCents != null);
+  const chartPeak = Math.max(1, ...week.map((bucket) => Number(bucket.total) || 0));
+  const metrics = [
+    ["今日总 Token", item?.metric || (day.length && hasUsage ? formatTokens(trendSum(day, "total")) : "—"), "含缓存"],
+    ["近 7 天总 Token", week.length && hasUsage ? formatTokens(trendSum(week, "total")) : "—", "按本机自然日"],
+    ["近 7 天 API 费用", costKnown ? formatUsd(trendSum(week, "pricedEquivalentCostCents")) : "—", costKnown ? "仅统计已计价用量" : "暂无可计价用量"],
+  ];
+  const chart = week.length && hasUsage ? `<ol class="provider-week" aria-label="最近 7 天每日总 Token">
+    ${week.map((bucket) => {
+      const amount = Number(bucket.total) || 0;
+      const label = new Date(bucket.start).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
+      const height = amount > 0 ? Math.max(2, amount / chartPeak * 100) : 0;
+      return `<li title="${escapeHtml(label)} · ${formatTokens(amount)} Token"><span>${formatTokens(amount)}</span><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="100" height="100" class="provider-week-track"/><rect x="0" y="${100 - height}" width="100" height="${height}"/></svg><small>${escapeHtml(label)}</small></li>`;
+    }).join("")}</ol>` : `<p class="ov-empty">暂无可显示的用量趋势</p>`;
+  return `<div class="provider-overview ov-root" data-provider="${source}">
+    <dl class="provider-metrics">${metrics.map(([label, value, note]) => `<div><dt>${label}</dt><dd><strong>${value}</strong><small>${note}</small></dd></div>`).join("")}</dl>
+    <div class="provider-overview-grid">
+      <section class="provider-panel provider-quota">
+        ${providerPanelHeader(source === "deepseek" ? "账户余额" : "订阅额度", "levels", "水位历史")}
+        ${item ? `<div class="ov-windows">${item.body}</div>` : `<p class="ov-empty">${escapeHtml(OVERVIEW_MISSING_HINTS[source])}</p>`}
+      </section>
+      <section class="provider-panel provider-usage">
+        ${providerPanelHeader("近 7 天用量", "trends", "消耗趋势")}${chart}
+      </section>
+      <section class="provider-panel provider-recent">
+        ${providerPanelHeader("最近一次调用", "events", "请求明细")}
+        ${overviewRecentHtml(usage?.lastEvent, "近 30 天暂无本地用量记录")}
+      </section>
+      ${item?.detail ? `<section class="provider-panel provider-detail"><div class="provider-panel-head"><h3>计量摘要</h3></div><div class="ov-detail">${item.detail}</div></section>` : ""}
+    </div>
+  </div>`;
 }
 
 let verificationBusy = false;
@@ -1436,13 +1459,6 @@ $('verificationPanel').addEventListener('click',async event=>{
     if(button.dataset.verification!=='export')window.widget.refresh();
   }
 });
-
-function devinCreditLabel(key) {
-  return ({ availablePromptCredits: "可用 Prompt credits", usedPromptCredits: "已用 Prompt credits",
-    availableFlowCredits: "可用 Flow credits", usedFlowCredits: "已用 Flow credits",
-    availableFlexCredits: "可用 Flex credits", usedFlexCredits: "已用 Flex credits",
-    overageBalanceMicros: "额外余额（百万分之一美元）", acuConsumed: "已用 ACU", acuLimit: "ACU 上限" })[key] || key;
-}
 
 const precisionNotes = {
   coarse: "只按基础模型合并，Fast 与 thinking effort 均不拆分。",
@@ -1492,27 +1508,29 @@ function modelRowHtml(row, { key, max, sum, precision, costAvailable }) {
   const label = window.ModelDisplay.format(row, { precision });
   const open = modelExpanded.has(key);
   const share = sum > 0 ? (Math.max(0, Number(row.total) || 0) / sum) * 100 : 0;
-  const cost = costAvailable ? formatUsd(row.costCents) : "未计价";
+  const priced = costAvailable && row.costCents != null;
+  const cost = priced ? formatUsd(row.costCents) : "未计价";
   const inputs = (Number(row.input) || 0) + (Number(row.cacheRead) || 0) + (Number(row.cacheWrite) || 0);
   const cells = MODEL_PARTS.map((part) => `<span class="${part.className}"><small><i></i>${part.label}</small><b>${formatTokens(row[part.field])}</b><em>${formatUsd(row[part.cost])}</em></span>`).join("")
     + `<span><small>推理 Token</small><b>${formatTokens(row.reasoning)}</b><em>含在输出中</em></span>`
     + `<span><small>缓存命中率</small><b>${inputs > 0 ? formatPct(((Number(row.cacheRead) || 0) / inputs) * 100) : "—"}</b><em>读缓存 / 全部输入</em></span>`
-    + `<span><small>API 等效合计</small><b>${cost}</b><em>${formatInteger(row.count)} 次请求</em></span>`
+    + `<span><small>API 费用合计</small><b>${cost}</b><em>${formatInteger(row.count)} 次请求</em></span>`
     + (row.unallocatedCostCents ? `<span><small>未拆分费用</small><b>${formatUsd(row.unallocatedCostCents)}</b><em>无法归入四类</em></span>` : "");
   return `<article class="md-row${open ? " open" : ""}">
     <button type="button" class="md-row-head" data-md-toggle="${escapeHtml(key)}" aria-expanded="${open}" title="${escapeHtml(label)} · 展开或收起明细">
       ${modelLogoHtml(row.name || row.label)}
       <span class="md-name"><b>${escapeHtml(label)}</b><small>${formatInteger(row.count)} 次 · 有效 ${formatTokens(row.effective)} · 占 ${share < 0.1 && share > 0 ? "&lt;0.1" : share.toFixed(1)}%</small></span>
-      <span class="md-value"><b>${formatTokens(row.total)}</b><small class="${costAvailable ? "" : "unpriced"}">${cost}</small></span>
+      <span class="md-value"><b>${formatTokens(row.total)}</b><small class="${priced ? "" : "unpriced"}">${cost}</small></span>
     </button>
     ${modelBarHtml(row, max)}
-    <div class="md-detail">${cells}</div>
+    <div class="md-detail"><div class="md-detail-inner">${cells}</div></div>
   </article>`;
 }
 
 function renderModels(d) {
   const precision = settings.modelPrecision || "coarse";
-  const source = settings.dataSource || "all";
+  const provider = currentProvider();
+  const source = providerScope() || settings.dataSource || "all";
   const donut = settings.modelView === "donut";
   $("modelList").hidden = donut;
   $("modelDonutPanel").hidden = !donut;
@@ -1528,15 +1546,18 @@ function renderModels(d) {
     button.classList.toggle("active", button.dataset.source === source);
   });
   const activeUsage = modelUsage?.key === settings.modelRange ? modelUsage : null;
-  const view = activeUsage?.sources?.[source] || activeUsage?.sources?.all;
+  const view = activeUsage?.sources?.[source] || (provider ? null : activeUsage?.sources?.all);
   if (!view) {
     const option = $("modelRangeSelect").selectedOptions[0];
-    $("modelCount").textContent = "读取中";
-    $("modelSubtitle").textContent = `${option?.textContent || "所选范围"} · 正在聚合持久化历史`;
+    const unavailable = Boolean(provider && activeUsage);
+    $("modelCount").textContent = unavailable ? "—" : "读取中";
+    $("modelSubtitle").textContent = `${option?.textContent || "所选范围"} · ${unavailable ? "该来源暂无统计" : "正在聚合持久化历史"}`;
+    const placeholder = `<div class="empty-state md-loading">${unavailable ? "所选范围暂无模型明细" : "正在计算模型用量…"}</div>`;
     modelListHtml = "";
     modelViewKey = "";
-    $("modelList").innerHTML = `<div class="empty-state md-loading">正在计算模型用量…</div>`;
-    $("modelDonutContent").innerHTML = `<div class="empty-state md-loading">正在计算模型用量…</div>`;
+    $("precisionNote").textContent = "";
+    $("modelList").innerHTML = placeholder;
+    $("modelDonutContent").innerHTML = placeholder;
     $("modelDonutNote").textContent = "";
     return;
   }
@@ -1546,7 +1567,7 @@ function renderModels(d) {
   $("modelCount").textContent = `${formatInteger(view.eventCount)} 次`;
   $("modelSubtitle").textContent = `${view.label || "全部"} · ${view.periodLabel || "当前周期"} · 按总 Token（含缓存）排序`;
   const unknownSpeed = ["all", "codex"].includes(source) ? donut ? " 环状图中 Codex 速度未知的请求并入非 Fast；原始记录不变。" : " Codex 优先持久化服务端响应 service_tier；抓不到响应时回退到本地请求记录，旧记录可能显示速度未知。" : "";
-  $("precisionNote").textContent = precisionNotes[precision] + unknownSpeed;
+  $("precisionNote").textContent = source === "antigravity" ? ANTIGRAVITY_USAGE_NOTE : precisionNotes[precision] + unknownSpeed;
   if (donut) { renderModelDonut(activeUsage, view, animate); return; }
   const rows = (view.modelBreakdowns?.[precision] || []).slice()
     .sort((a, b) => (Number(b.total) || 0) - (Number(a.total) || 0));
@@ -1563,6 +1584,7 @@ function renderModels(d) {
   modelListHtml = html;
   $("modelList").classList.toggle("animate", animate);
   $("modelList").innerHTML = html;
+  scheduleGliderSync();
 }
 
 let modelDonutState = null;
@@ -1573,14 +1595,14 @@ function modelColor(key) {
 }
 function renderModelDonut(usage, view, animate = false) {
   const metric = ["total", "effective", "costCents"].includes(settings.modelMetric) ? settings.modelMetric : "total";
-  const label = metric === "costCents" ? "美元等效" : metric === "effective" ? "有效 Token" : "总 Token";
-  const format = metric === "costCents" ? formatUsd : formatTokens;
-  const result = window.UsageCharts.modelSlices(usage.sources, { source: settings.dataSource, precision: settings.modelPrecision, metric });
+  const label = metric === "costCents" ? "API 费用" : metric === "effective" ? "有效 Token" : "总 Token";
+  const format = metric === "costCents" ? (cents) => cents == null ? "未计价" : formatUsd(cents) : formatTokens;
+  const result = window.UsageCharts.modelSlices(usage.sources, { source: providerScope() || settings.dataSource, precision: settings.modelPrecision, metric });
   modelDonutState = { ...result, metric, label };
   document.querySelectorAll("[data-model-metric]").forEach((button) => button.classList.toggle("active", button.dataset.modelMetric === metric));
   $("modelSubtitle").textContent = `${view.label || "全部"} · ${view.periodLabel || "当前周期"} · ${label}占比`;
   const coverage = Number(view.costCoveragePercent);
-  $("modelDonutNote").textContent = `占比按${label}计算，所有模型均保留；悬停或聚焦图例查看详情。${metric === "costCents" ? ` 仅统计已知价格，计价覆盖 ${Number.isFinite(coverage) ? formatPct(coverage) : "未知"}；未计价用量不代表免费。DeepSeek 官方日账单按消费日汇率换算，本机会话为官方单价估算。` : ""}`;
+  $("modelDonutNote").textContent = `占比按${label}计算，所有模型均保留；悬停或聚焦图例查看详情。${metric === "costCents" ? ` 仅统计已知价格，计价覆盖 ${Number.isFinite(coverage) ? formatPct(coverage) : "未知"}。DeepSeek 本机会话按官方费率和消费日汇率计价。` : ""}`;
   const content = $("modelDonutContent");
   content.classList.toggle("animate", animate);
   if (!result.rows.length) {
@@ -1602,17 +1624,18 @@ function renderModelDonut(usage, view, animate = false) {
       <strong>${row.percent.toFixed(row.percent >= 10 ? 1 : 2)}%</strong>
     </button>`).join("");
   content.innerHTML = `<div class="md-donut-visual"><svg class="md-donut-svg" viewBox="0 0 200 200" role="img" aria-label="${label}按模型分布"><circle class="md-donut-track" cx="100" cy="100" r="74" fill="none" stroke-width="22"/>${circles}</svg><div class="md-donut-center"><span id="modelDonutLabel">${label}合计</span><strong id="modelDonutValue">${format(result.total)}</strong><small id="modelDonutShare">${result.total > 0 ? `${result.rows.length} 个分组` : "暂无可计算占比的用量"}</small></div></div><div class="md-donut-legend">${legend}</div>`;
+  scheduleGliderSync();
 }
 function highlightModelDonut(index = -1) {
   if (!modelDonutState || !$("modelDonutValue")) return;
   const row = modelDonutState.rows[index];
-  const format = modelDonutState.metric === "costCents" ? formatUsd : formatTokens;
+  const format = modelDonutState.metric === "costCents" ? (cents) => cents == null ? "未计价" : formatUsd(cents) : formatTokens;
   $("modelDonutContent").querySelectorAll("[data-donut-index]").forEach((element) => {
     element.classList.toggle("muted", Boolean(row) && Number(element.dataset.donutIndex) !== index);
     element.classList.toggle("selected", Boolean(row) && Number(element.dataset.donutIndex) === index);
   });
   $("modelDonutLabel").textContent = row?.label || `${modelDonutState.label}合计`;
-  $("modelDonutValue").textContent = format(row?.value ?? modelDonutState.total);
+  $("modelDonutValue").textContent = format(row ? row.value : modelDonutState.total);
   $("modelDonutShare").textContent = row ? `${row.percent.toFixed(2)}% · ${formatInteger(row.count)} 次` : `${modelDonutState.rows.length} 个分组`;
 }
 
@@ -1769,9 +1792,10 @@ function chartSvg(series, metric, range, breakdown = false, speedBreakdown = fal
         : "";
       const hitX = left + index * slot;
       const hitbox = `<rect class="chart-hitbox" x="${hitX.toFixed(2)}" y="${top}" width="${slot.toFixed(2)}" height="${plotHeight}" />`;
+      const rail = `<rect class="chart-hover-rail" x="${(hitX + 1).toFixed(2)}" y="${top}" width="${Math.max(2, slot - 2).toFixed(2)}" height="${plotHeight}" rx="4" />`;
       if (!stacked) {
         const y = baseY - barHeight;
-        return `<g class="chart-column" data-chart-index="${index}">${hitbox}<rect class="chart-bar" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${barHeight.toFixed(2)}" rx="${Math.min(4, barWidth / 2)}"></rect>${label}</g>`;
+        return `<g class="chart-column" data-chart-index="${index}">${rail}${hitbox}<rect class="chart-bar" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${barHeight.toFixed(2)}" rx="${Math.min(4, barWidth / 2)}"></rect>${label}</g>`;
       }
       let y = baseY;
       const rects = segmentDefs.map((def, segmentIndex) => {
@@ -1780,10 +1804,11 @@ function chartSvg(series, metric, range, breakdown = false, speedBreakdown = fal
         y -= heightValue;
         return `<rect class="chart-segment ${def.className}"${def.color ? ` fill="${def.color}"` : ""} x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${heightValue.toFixed(2)}" rx="${segmentIndex === segmentDefs.length - 1 ? Math.min(3, barWidth / 2) : 0}"></rect>`;
       }).join("");
-      return `<g class="chart-column" data-chart-index="${index}">${hitbox}${rects}${label}</g>`;
+      return `<g class="chart-column" data-chart-index="${index}">${rail}${hitbox}${rects}${label}</g>`;
     })
     .join("");
-  return `<svg class="bar-chart${custom ? " custom-range" : ""}${animate ? " animate" : ""}"${custom ? ` width="${width}"` : ""} viewBox="0 0 ${width} ${height}" role="img" aria-label="消耗柱状图">${grid}${bars}</svg>`;
+  const defs = `<defs><linearGradient id="chartMintGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#86f2c7"/><stop offset="1" stop-color="#2eb884"/></linearGradient></defs>`;
+  return `<svg class="bar-chart${custom ? " custom-range" : ""}${animate ? " animate" : ""}"${custom ? ` width="${width}"` : ""} viewBox="0 0 ${width} ${height}" role="img" aria-label="消耗柱状图">${defs}${grid}${bars}</svg>`;
 }
 
 function customTrendPayload() {
@@ -1838,10 +1863,12 @@ function compositionBarHtml(row, className = "ev-bar") {
 }
 
 function renderTrends(d) {
+  const provider = currentProvider();
+  const source = providerScope() || settings.dataSource || "all";
   const range = settings.trendRange || "day";
   const custom = range === "custom";
   const chart = $("trendChart");
-  const scrollKey = custom ? JSON.stringify(customTrendPayload()) : range;
+  const scrollKey = `${source}:${custom ? JSON.stringify(customTrendPayload()) : range}`;
   if (trendChartScroll.key !== scrollKey) {
     trendChartScroll = { key: scrollKey, left: 0 };
   } else if (chart.querySelector(".bar-chart")) {
@@ -1856,10 +1883,9 @@ function renderTrends(d) {
     customTrendFormKey = formKey;
   }
   if (custom && customTrendKey !== JSON.stringify(customTrendPayload())) loadCustomTrends();
-  const source = settings.dataSource || "all";
-  const view = custom
-    ? customTrendUsage?.sources?.[source] || { label: source === "all" ? "全部" : sourceName(source), trends: {}, costAvailable: true }
-    : d.sources?.[source] || d.sources?.all || { trends: d.trends, costAvailable: true, label: "Cursor" };
+  const emptyView = { label: source === "all" ? "全部" : sourceName(source), trends: {}, costAvailable: false };
+  const view = custom ? customTrendUsage?.sources?.[source] || emptyView
+    : d.sources?.[source] || (provider ? emptyView : d.sources?.all || { trends: d.trends, costAvailable: true, label: "Cursor" });
   let metric = settings.trendMetric || "total";
   if (metric === "costCents") metric = "equivalentCostCents";
   const modelBreakdown = Boolean(settings.trendModelBreakdown);
@@ -1868,6 +1894,7 @@ function renderTrends(d) {
   if (metric === "equivalentCostCents" && !view.costAvailable) metric = "total";
   if (breakdown && metric === "effective") metric = "total";
   const series = view.trends?.[range] || [];
+  const known = metric !== "equivalentCostCents" || series.some((bucket) => bucket.pricedEquivalentCostCents != null);
   const total = series.reduce((sum, item) => sum + (Number(item[metric]) || 0), 0);
   const peak = series.reduce((best, item) => !best || (item[metric] || 0) > (best[metric] || 0) ? item : best, null);
   const unit = window.TrendRange.units[settings.trendCustomUnit || "day"];
@@ -1882,13 +1909,13 @@ function renderTrends(d) {
   const elapsed = series.filter((item) => !(Number(item.start) > now));
   const bucket = custom ? unit?.bucketLabel || "时段" : range === "day" ? "小时" : "天";
   const hasPeak = !pending && peak && Number(peak[metric]) > 0;
-  $("trendTotalLabel").textContent = `${metric === "equivalentCostCents" ? "美元等效" : metric === "effective" ? "有效 Token" : "总 Token"}合计`;
-  $("trendTotal").textContent = pending ? "—" : formatMetric(total, metric);
+  $("trendTotalLabel").textContent = `${metric === "equivalentCostCents" ? "API 费用" : metric === "effective" ? "有效 Token" : "总 Token"}合计`;
+  $("trendTotal").textContent = pending || !known ? "—" : formatMetric(total, metric);
   $("trendPeakLabel").textContent = hasPeak ? `峰值 · ${peak.label || peak.shortLabel}` : "峰值";
   $("trendPeakLabel").title = $("trendPeakLabel").textContent;
   $("chartPeak").textContent = hasPeak ? formatMetric(peak[metric], metric) : "—";
   $("trendAvgLabel").textContent = `平均 / ${bucket}`;
-  $("trendAvg").textContent = !pending && elapsed.length ? formatMetric(total / elapsed.length, metric) : "—";
+  $("trendAvg").textContent = !pending && known && elapsed.length ? formatMetric(total / elapsed.length, metric) : "—";
   hideChartTooltip();
   chartTooltipContext = { series, metric, breakdown, speedBreakdown, modelBreakdown };
   if (pending) {
@@ -1913,7 +1940,13 @@ function renderTrends(d) {
   $("modelBreakdownBtn").setAttribute("aria-pressed", String(modelBreakdown));
   const coverage = Number(view.costCoveragePercent);
   const priceDate = d.pricing?.fetchedAt ? formatDate(d.pricing.fetchedAt) : "内置";
-  $("trendFootnote").textContent = `覆盖 ${Number.isFinite(coverage) ? formatPct(coverage) : "—"} · 价表 ${priceDate} · Codex 使用 9/18 假设计价并按 Fast 2.5×，自动审批每完整 turn $0.01；Cursor 使用官方价。DeepSeek 官方日账单按消费日汇率换算，本机会话为官方单价估算。`;
+  const costNotes = [
+    (!provider || provider === "codex") && "Codex 按 OpenAI 官方 API 费率，速度未知时采用 Standard。",
+    (!provider || provider === "cursor") && "Cursor 使用官方价。",
+    (!provider || provider === "deepseek") && "DeepSeek 本机会话按官方费率和消费日汇率计价。",
+  ].filter(Boolean).join("");
+  $("trendFootnote").textContent = source === "antigravity" ? ANTIGRAVITY_USAGE_NOTE : `覆盖 ${Number.isFinite(coverage) ? formatPct(coverage) : "—"} · 价表 ${priceDate}${costNotes ? ` · ${costNotes}` : ""}`;
+  scheduleGliderSync();
 }
 
 function chartTooltipTarget(clientX, clientY) {
@@ -1931,17 +1964,23 @@ function chartTooltipTarget(clientX, clientY) {
   };
 }
 
-function animateChartTooltip() {
+let chartTooltipLastTime = 0;
+function animateChartTooltip(now) {
   chartTooltipFrame = null;
-  if (!chartTooltipVisible) return;
+  if (!chartTooltipVisible) { chartTooltipLastTime = 0; return; }
+  const dt = chartTooltipLastTime ? Math.min(0.05, Math.max(0.004, (now - chartTooltipLastTime) / 1000)) : 1 / 60;
+  chartTooltipLastTime = now;
+  const factor = 1 - Math.exp(-22 * dt);
   const position = chartTooltipPosition;
-  position.x += (position.targetX - position.x) * 0.3;
-  position.y += (position.targetY - position.y) * 0.3;
-  if (Math.abs(position.targetX - position.x) < 0.1) position.x = position.targetX;
-  if (Math.abs(position.targetY - position.y) < 0.1) position.y = position.targetY;
+  position.x += (position.targetX - position.x) * factor;
+  position.y += (position.targetY - position.y) * factor;
+  if (Math.abs(position.targetX - position.x) < 0.12) position.x = position.targetX;
+  if (Math.abs(position.targetY - position.y) < 0.12) position.y = position.targetY;
   $("chartTooltip").style.translate = `${position.x.toFixed(2)}px ${position.y.toFixed(2)}px`;
   if (position.x !== position.targetX || position.y !== position.targetY) {
     chartTooltipFrame = requestAnimationFrame(animateChartTooltip);
+  } else {
+    chartTooltipLastTime = 0;
   }
 }
 
@@ -1976,7 +2015,7 @@ function trendLegendHtml(metric, breakdown, speedBreakdown, modelBreakdown = fal
   if (speed && composition) return `${speed}${composition}`;
   if (composition) return composition;
   if (speed) return speed;
-  return `<i></i><b id="legendText">${metric === "effective" ? "有效 Token 新增" : metric === "total" ? "总 Token 新增（含缓存）" : "美元等效费用新增"}</b>`;
+  return `<i></i><b id="legendText">${metric === "effective" ? "有效 Token 新增" : metric === "total" ? "总 Token 新增（含缓存）" : "官方 API 费用"}</b>`;
 }
 
 function fillChartTooltip(index) {
@@ -1986,6 +2025,7 @@ function fillChartTooltip(index) {
   const breakdown = Boolean(chartTooltipContext.breakdown);
   const speedBreakdown = Boolean(chartTooltipContext.speedBreakdown);
   const modelBreakdown = Boolean(chartTooltipContext.modelBreakdown);
+  const unpriced = metric === "equivalentCostCents" && item.count > 0 && item.pricedEquivalentCostCents == null;
   const definitions = breakdown || speedBreakdown || modelBreakdown
     ? chartSegmentDefinitions(metric, { breakdown, speedBreakdown, modelBreakdown, series: chartTooltipContext.series })
     : compositionSegmentDefinitions(metric);
@@ -1996,8 +2036,8 @@ function fillChartTooltip(index) {
   const partTotal = parts.reduce((sum, part) => sum + part.value, 0);
   $("chartTooltip").classList.toggle("wide", modelBreakdown || Boolean(speedBreakdown && breakdown));
   $("chartTooltipLabel").textContent = item.label || item.shortLabel || "该时段";
-  $("chartTooltipTotal").textContent = formatMetric(item[metric], metric);
-  $("chartTooltipRows").innerHTML = parts.map((part) => {
+  $("chartTooltipTotal").textContent = unpriced ? "未计价" : formatMetric(item[metric], metric);
+  $("chartTooltipRows").innerHTML = unpriced ? "" : parts.map((part) => {
     const percent = partTotal > 0 ? part.value / partTotal * 100 : 0;
     return `<div class="chart-tooltip-row ${part.className}"><span>${part.color ? trendModelSwatch(part.color) : "<i></i>"}${escapeHtml(part.label)}</span><b>${escapeHtml(formatMetric(part.value, metric))}</b><em>${percent.toFixed(percent >= 10 ? 0 : 1)}%</em></div>`;
   }).join("");
@@ -2009,14 +2049,128 @@ function hideChartTooltip() {
   if (!$("chartTooltip")) return;
   chartTooltipVisible = false;
   chartHoveredIndex = -1;
-  $("chartTooltip").classList.remove("visible", "wide");
+  activityHoveredCell?.classList.remove("is-hovered");
+  activityHoveredCell = null;
+  $("chartTooltip").classList.remove("visible", "wide", "models");
   $("chartTooltip").setAttribute("aria-hidden", "true");
   $("trendChart")?.querySelector(".bar-chart")?.classList.remove("has-hover");
   $("trendChart")?.querySelectorAll(".chart-column.is-hovered").forEach((column) => column.classList.remove("is-hovered"));
+  $("levelChart")?.querySelector(".level-crosshair")?.classList.remove("visible");
+  $("levelChart")?.querySelectorAll(".level-dot.is-hovered").forEach((dot) => {
+    dot.classList.remove("is-hovered");
+    dot.setAttribute("r", "2.4");
+  });
+  chartTooltipLastTime = 0;
   if (chartTooltipFrame !== null) {
     cancelAnimationFrame(chartTooltipFrame);
     chartTooltipFrame = null;
   }
+}
+
+function chartModelGroups(models) {
+  const groups = new Map();
+  for (const row of models || []) {
+    const name = window.ModelDisplay?.descriptor(row.model).name || row.model;
+    const key = `${row.source}\0${String(name).toLowerCase()}`;
+    const group = groups.get(key) || {
+      source: row.source, model: row.model, label: name, total: 0, count: 0,
+      costCents: null, unpriced: 0,
+    };
+    group.total += Number(row.total) || 0;
+    group.count += Number(row.count) || 0;
+    group.unpriced += Number(row.unpriced) || 0;
+    if (row.costCents != null && Number.isFinite(Number(row.costCents))) group.costCents = (group.costCents || 0) + Number(row.costCents);
+    groups.set(key, group);
+  }
+  const names = new Map();
+  for (const group of groups.values()) names.set(group.label, (names.get(group.label) || 0) + 1);
+  for (const group of groups.values()) if (names.get(group.label) > 1) group.label = `${sourceName(group.source)} · ${group.label}`;
+  return [...groups.values()];
+}
+
+function activityDollar(group) {
+  return { cents: group.costCents, partial: group.unpriced > 0 && group.costCents != null, missing: group.costCents == null };
+}
+
+function activityDollarText(amount) {
+  if (!amount || amount.missing) return "未计价";
+  return `${amount.partial ? "≈" : ""}${formatUsd(amount.cents)}`;
+}
+
+function fillActivityTooltip(cell) {
+  const day = activityByDay.get(String(cell.dataset.heatDay)) || null;
+  const dollar = Boolean(settings.heatDollar);
+  const groups = chartModelGroups(day?.models);
+  const ordered = settings.heatModelSort && window.ReceiptModel?.compareModels
+    ? groups.sort((a, b) => window.ReceiptModel.compareModels(
+      { source: a.source, model: a.model, label: a.label },
+      { source: b.source, model: b.model, label: b.label },
+    ))
+    : groups.sort((a, b) => b.total - a.total || a.label.localeCompare(b.label, "zh-CN"));
+  const shown = ordered.slice(0, 8);
+  const metricValue = (group) => {
+    if (!dollar) return group.total;
+    const amount = activityDollar(group);
+    return amount.missing ? null : amount.cents;
+  };
+  const basis = ordered.reduce((sum, group) => sum + (metricValue(group) || 0), 0);
+  const incomplete = dollar && ordered.some((group) => {
+    const amount = activityDollar(group);
+    return amount.missing || amount.partial;
+  });
+  $("chartTooltip").classList.toggle("wide", false);
+  $("chartTooltip").classList.toggle("models", shown.length > 0);
+  $("chartTooltipLabel").textContent = cell.dataset.heatDate || "";
+  $("chartTooltipTotal").textContent = dollar
+    ? (!ordered.length ? (cell.dataset.heatEmpty === "1" ? formatUsd(0) : "未计价") : (basis === 0 && incomplete ? "未计价" : `${incomplete ? "≈" : ""}${formatUsd(basis)}`))
+    : (cell.dataset.heatTotal || "0");
+  $("chartTooltipRows").innerHTML = shown.map((group) => {
+    const amount = activityDollar(group);
+    const value = dollar ? (amount.missing ? null : amount.cents) : group.total;
+    const share = basis > 0 && value != null ? value / basis * 100 : 0;
+    return `<div class="chart-tooltip-row"><span>${escapeHtml(group.label)}</span><b>${dollar ? activityDollarText(amount) : formatTokens(group.total)}</b><em>${value == null ? "—" : `${share.toFixed(share >= 10 ? 0 : 1)}%`}</em></div>`;
+  }).join("");
+  const extra = ordered.length > shown.length ? `<span>另有 ${formatInteger(ordered.length - shown.length)} 个模型</span>` : "";
+  const note = cell.dataset.heatEmpty === "1" ? "当天无记录" : dollar ? "按官方 API 价格，仅汇总已计价记录" : "包含缓存命中";
+  $("chartTooltipMeta").innerHTML = `<span>${escapeHtml(cell.dataset.heatCount || "0")} 次调用</span>${extra}<span>${note}</span>`;
+}
+
+function activityCellFromPoint(grid, clientX, clientY) {
+  const rect = grid.getBoundingClientRect?.();
+  const cells = grid.children;
+  if (!rect?.width || !rect?.height || !cells?.length) return null;
+  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+  const rows = 7;
+  const columns = Math.floor(cells.length / rows);
+  if (!columns) return null;
+  const styles = typeof getComputedStyle === "function" ? getComputedStyle(grid) : {};
+  const columnGap = Number.parseFloat(styles.columnGap) || 0;
+  const rowGap = Number.parseFloat(styles.rowGap) || 0;
+  const column = Math.min(columns - 1, Math.max(0, Math.floor((clientX - rect.left) / ((rect.width - columnGap * (columns - 1)) / columns + columnGap))));
+  const row = Math.min(rows - 1, Math.max(0, Math.floor((clientY - rect.top) / ((rect.height - rowGap * (rows - 1)) / rows + rowGap))));
+  return cells[column * rows + row] || null;
+}
+
+function handleActivityPointerMove(event) {
+  const grid = event.target?.closest?.(".ov-heat-grid");
+  const cell = (grid && activityCellFromPoint(grid, event.clientX, event.clientY))
+    || event.target?.closest?.(".ov-heat-cell")
+    || null;
+  if (!cell?.dataset?.heatDate || cell.classList.contains("pad")) {
+    if (activityHoveredCell) hideChartTooltip();
+    return;
+  }
+  const firstShow = !chartTooltipVisible;
+  if (cell !== activityHoveredCell) {
+    fillActivityTooltip(cell);
+    activityHoveredCell?.classList.remove("is-hovered");
+    cell.classList.add("is-hovered");
+    activityHoveredCell = cell;
+  }
+  chartTooltipVisible = true;
+  $("chartTooltip").classList.add("visible");
+  $("chartTooltip").setAttribute("aria-hidden", "false");
+  moveChartTooltip(event.clientX, event.clientY, firstShow);
 }
 
 function handleChartPointerMove(event) {
@@ -2043,21 +2197,22 @@ function handleChartPointerMove(event) {
 function liveQuotaPoints(d) {
   if (!d) return [];
   const at = d.fetchedAt || Date.now();
-  const windows = Array.isArray(d.codex?.quota?.windows) && d.codex.quota.windows.length
-    ? d.codex.quota.windows
-    : [d.codex?.quota?.primary, d.codex?.quota?.secondary].filter(Boolean);
+  const observed = (quota) => {
+    const remaining = window.OfficialQuota.remaining(quota, at);
+    return remaining == null ? null : 100 - remaining;
+  };
   return [
     d.cursorModels && { source: "cursor", pool: d.cursorModels.samplePool || d.cursorModels.quotaPool || "cursor-models", timestamp: d.cursorModels.sampledAt ?? at,
-      windowMinutes: d.cursorModels.windowMinutes, usedPercent: d.cursorModels.officialPercentUsed ?? d.cursorModels.percentUsed,
+      windowMinutes: d.cursorModels.windowMinutes, usedPercent: observed(d.cursorModels),
       resetsAt: d.cursorModels.resetsAt ?? (d.subscriptionKind === "x-subscription" ? null : d.billingCycleEnd),
       startsAt: d.cursorModels.startsEstimated ? null : d.cursorModels.startsAt ?? (d.subscriptionKind === "x-subscription" ? null : d.billingCycleStart) },
     d.otherModels && { source: "cursor", pool: d.otherModels.samplePool || "other-models", timestamp: d.otherModels.sampledAt ?? at,
-      usedPercent: d.otherModels.percentUsed, resetsAt: d.otherModels.resetsAt ?? d.billingCycleEnd, startsAt: d.otherModels.startsAt ?? d.billingCycleStart },
-    ...windows.map((window) => ({
+      usedPercent: observed(d.otherModels), resetsAt: d.otherModels.resetsAt ?? d.billingCycleEnd, startsAt: d.otherModels.startsAt ?? d.billingCycleStart },
+    ...codexQuotaWindows(d.codex).map((window) => ({
       source: "codex",
       pool: `${window.slot || "window"}-${window.windowMinutes}`,
-      timestamp: at,
-      usedPercent: window.usedPercent,
+      timestamp: window.sampledAt ?? at,
+      usedPercent: observed(window),
       windowMinutes: window.windowMinutes,
       resetsAt: window.resetsAt,
     })),
@@ -2065,7 +2220,7 @@ function liveQuotaPoints(d) {
       source: "claude",
       pool: window.pool,
       timestamp: window.sampledAt ?? at,
-      usedPercent: window.officialUsedPercent ?? window.usedPercent,
+      usedPercent: observed(window),
       windowMinutes: window.windowMinutes,
       resetsAt: window.resetsAt,
     })),
@@ -2077,7 +2232,14 @@ function liveQuotaPoints(d) {
       source: "kimi", pool: w.pool, timestamp: w.sampledAt, usedPercent: w.usedPercent,
       windowMinutes: w.windowMinutes, resetsAt: w.resetsAt, startsAt: w.startsAt,
     })),
-  ].filter(Boolean);
+    ...(d.antigravity?.subscription?.cached ? [] : d.antigravity?.quota?.windows || []).filter(w => !w.expired && !w.inactive).map(w => ({
+      source: 'antigravity', pool: w.pool, timestamp: w.sampledAt, usedPercent: w.usedPercent, resetsAt: w.resetsAt,
+    })),
+    ...(d.zcode?.subscription?.cached ? [] : d.zcode?.quota?.windows || []).filter(w => !w.expired && !w.notStarted && !w.inactive && !w.cached).map(w => ({
+      source: "zcode", pool: w.pool, timestamp: w.sampledAt, usedPercent: w.usedPercent,
+      windowMinutes: w.windowMinutes, resetsAt: w.resetsAt, startsAt: w.startsAt,
+    })),
+  ].filter((point) => point && point.usedPercent != null);
 }
 
 function formatDateTime(ts) {
@@ -2089,6 +2251,60 @@ function formatDateTime(ts) {
 function speedLabel(event) {
   if (event?.fastKnown === false) return { text: "速度未知", className: "unknown" };
   return event?.fast ? { text: "Fast", className: "fast" } : { text: "非 Fast", className: "normal" };
+}
+
+const LEVEL_PROVIDER_ORDER = ["cursor", "codex", "claude", "deepseek", "devin", "kimi", "zcode", "antigravity"];
+const LEVEL_PROVIDER_NAMES = {
+  cursor: "Cursor", codex: "Codex", claude: "Claude Code", deepseek: "DeepSeek",
+  devin: "Devin", kimi: "Kimi Code", antigravity: "Antigravity", zcode: "ZCode",
+};
+
+function levelPoolSource(pool) {
+  if (pool?.source) return pool.source;
+  const id = String(pool?.id || "");
+  if (id.startsWith("other-") || id.startsWith("cursor")) return "cursor";
+  return id.split("-")[0] || "cursor";
+}
+
+function levelPeriodLabel(pool) {
+  return String(pool?.label || "").replace(/^(?:Cursor|Codex|Claude|Devin|DeepSeek|Kimi Code|ZCode|Antigravity)(?:\s+·)?\s+/, "") || pool?.label || "";
+}
+
+function levelProviderGroups(pools) {
+  const groups = new Map();
+  for (const pool of pools || []) {
+    const source = levelPoolSource(pool);
+    if (!groups.has(source)) groups.set(source, []);
+    groups.get(source).push(pool);
+  }
+  const ordered = [
+    ...LEVEL_PROVIDER_ORDER.filter((source) => groups.has(source)),
+    ...[...groups.keys()].filter((source) => !LEVEL_PROVIDER_ORDER.includes(source)),
+  ];
+  return ordered.map((source) => ({
+    source,
+    name: LEVEL_PROVIDER_NAMES[source] || sourceName(source),
+    pools: groups.get(source),
+  }));
+}
+
+function levelPools() {
+  return snapshot.data?.quotaTimeline?.pools || quotaTimeline?.pools || [];
+}
+
+function activeLevelPool() {
+  const source = currentProvider();
+  if (!source) return settings.quotaLevelPool;
+  const available = levelPools().filter((pool) => levelPoolSource(pool) === source && pool.hasData);
+  return (available.find((pool) => pool.id === providerLevelPools[source]) || available[0])?.id;
+}
+
+function currentLevelTimeline() {
+  const initial = snapshot.data?.quotaTimeline;
+  if (!currentProvider()) return quotaTimeline || initial;
+  const pool = activeLevelPool();
+  if (!pool) return null;
+  return quotaTimeline?.pool === pool ? quotaTimeline : initial?.pool === pool ? initial : null;
 }
 
 function levelChartSvg(series, cycle, timeline = {}, animate = false) {
@@ -2107,7 +2323,8 @@ function levelChartSvg(series, cycle, timeline = {}, animate = false) {
   const padding = Math.max(0.01, (Math.max(...values) - Math.min(...values)) * 0.1);
   const minValue = balanceMode ? Math.min(...values) - padding : 0;
   const maxValue = balanceMode ? Math.max(...values) + padding : 100;
-  const minAt = balanceMode ? cycle.startAt : series[0].at;
+  const opening = cycle?.openingFullSample;
+  const minAt = balanceMode ? cycle.startAt : (opening ?? series[0]).at;
   const maxAt = balanceMode ? Math.min(cycle.endAt, Date.now()) : series[series.length - 1].at;
   const span = Math.max(1, maxAt - minAt);
   const xOf = (at) => left + ((at - minAt) / span) * plotWidth;
@@ -2118,7 +2335,7 @@ function levelChartSvg(series, cycle, timeline = {}, animate = false) {
     const y = yOf(value);
     return `<line class="chart-grid" x1="${left}" y1="${y}" x2="${left + plotWidth}" y2="${y}"/><text class="axis-y" x="${left - 7}" y="${y + 4}" text-anchor="end">${balanceMode ? formatBalance(value, timeline.currency) : `${value}%`}</text>`;
   }).join("");
-  const labels = [series[0], series[Math.floor(series.length / 2)], series[series.length - 1]]
+  const labels = [opening ?? series[0], series[Math.floor(series.length / 2)], series[series.length - 1]]
     .filter((item, index, list) => list.findIndex((entry) => entry.at === item.at) === index)
     .map((item, index, list) => `<text class="axis-x" x="${xOf(item.at).toFixed(1)}" y="${baseY + 22}" text-anchor="${list.length > 1 && index === list.length - 1 ? "end" : index === 0 && list.length > 1 ? "start" : "middle"}">${escapeHtml(formatDateTime(item.at))}</text>`)
     .join("");
@@ -2129,14 +2346,123 @@ function levelChartSvg(series, cycle, timeline = {}, animate = false) {
     const widthHit = Math.max(8, plotWidth / Math.max(series.length, 1));
     return `<rect class="chart-hitbox" data-level-index="${index}" x="${(x - widthHit / 2).toFixed(1)}" y="${top}" width="${widthHit.toFixed(1)}" height="${plotHeight}"></rect>`;
   }).join("");
+  const openingDot = opening ? `<circle class="level-opening" cx="${xOf(opening.at).toFixed(1)}" cy="${yOf(opening.remainingPercent).toFixed(1)}" r="4"><title>${escapeHtml(`${formatDateTime(opening.at)} · 官方满额采样 ${formatCursorPct(opening.remainingPercent)}`)}</title></circle>` : "";
   // Clip the reference to the existing data domain; never add its end to series.
   const reference = window.UsageCharts.uniformSegment(cycle, minAt, maxAt);
   const uniform = reference.length ? `<polyline class="uniform-line" points="${reference.map((point) => `${xOf(point.at).toFixed(1)},${yOf(point.remainingPercent).toFixed(1)}`).join(" ")}"><title>匀速使用：周期初 100%，周期末 0%</title></polyline>` : "";
-  return `<svg class="bar-chart level-chart${animate ? " animate" : ""}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${balanceMode ? "DeepSeek 余额变化趋势" : "额度水位与匀速使用参考线"}">${ticks}<polygon class="level-area" points="${area}"></polygon>${uniform}<polyline class="level-line" pathLength="100" points="${points.join(" ")}"></polyline>${dots}${hits}${labels}</svg>`;
+  const defs = `<defs><linearGradient id="levelAreaGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6ee7b7" stop-opacity="0.34"/><stop offset="1" stop-color="#6ee7b7" stop-opacity="0.01"/></linearGradient></defs>`;
+  const crosshair = `<line class="level-crosshair" x1="0" y1="${top}" x2="0" y2="${baseY}"></line>`;
+  return `<svg class="bar-chart level-chart${animate ? " animate" : ""}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${balanceMode ? "DeepSeek 余额变化趋势" : "额度水位与匀速使用参考线"}">${defs}${ticks}<polygon class="level-area" points="${area}"></polygon>${uniform}${crosshair}<polyline class="level-line" pathLength="100" points="${points.join(" ")}"></polyline>${dots}${hits}${openingDot}${labels}</svg>`;
 }
 
-function renderLevels() {
-  const timeline = quotaTimeline || snapshot.data?.quotaTimeline;
+function playPeriodEntrance() {
+  if (reducedMotion() || document.hidden) return;
+  const row = $("levelPeriodSwitch");
+  row.classList.remove("pop");
+  void row.offsetWidth;
+  row.classList.add("pop");
+}
+
+function renderLevelControls({ animatePeriods = false } = {}) {
+  const source = currentProvider();
+  const timeline = currentLevelTimeline();
+  const pools = source ? levelPools().filter((pool) => levelPoolSource(pool) === source) : timeline?.pools || [];
+  const selectedPool = activeLevelPool();
+  const activePool = (source || pools.some((pool) => pool.id === selectedPool)) ? selectedPool : timeline?.pool || selectedPool;
+  const groups = levelProviderGroups(pools);
+  const activeSource = levelPoolSource(pools.find((pool) => pool.id === activePool) || { id: activePool });
+  const activeGroup = groups.find((group) => group.source === activeSource) || groups[0];
+  if (!source && activeGroup && activePool) levelProviderPool[activeGroup.source] = activePool;
+  const providerHost = $("levelProviderSwitch");
+  const providerKey = groups.map((group) => `${group.source}:${group.pools.some((pool) => pool.hasData) ? 1 : 0}:${group.name}`).join("|");
+  if (levelProviderKey !== providerKey) {
+    levelProviderKey = providerKey;
+    providerHost.innerHTML = groups.map((group) => {
+      const active = group.source === activeGroup?.source;
+      const enabled = group.pools.some((pool) => pool.hasData);
+      return `<button type="button"${active ? ` class="active"` : ""} data-level-provider="${escapeHtml(group.source)}" aria-pressed="${active}" title="${escapeHtml(group.name)}${enabled ? "" : " · 暂无采样"}"${enabled ? "" : " disabled"}>${sourceLogoHtml(group.source, "ls-logo")}<span class="ls-name">${escapeHtml(group.name)}</span></button>`;
+    }).join("");
+  }
+  providerHost.querySelectorAll("[data-level-provider]").forEach((button) => {
+    const active = button.dataset.levelProvider === activeGroup?.source;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  const periods = activeGroup?.pools || [];
+  const periodHost = $("levelPeriodSwitch");
+  const periodKey = `${activeGroup?.source || ""}:${periods.map((pool) => `${pool.id}:${pool.hasData ? 1 : 0}:${levelPeriodLabel(pool)}`).join("|")}`;
+  periodHost.hidden = periods.length === 0;
+  if (levelPeriodKey !== periodKey) {
+    levelPeriodKey = periodKey;
+    periodHost.innerHTML = periods.map((pool) => {
+      const active = pool.id === activePool;
+      return `<button type="button" class="lv-period${active ? " active" : ""}" data-level-pool="${escapeHtml(pool.id)}" aria-pressed="${active}" title="${escapeHtml(pool.label)}${pool.hasData ? "" : " · 暂无采样"}"${pool.hasData ? "" : " disabled"}>${escapeHtml(levelPeriodLabel(pool))}</button>`;
+    }).join("");
+    if (animatePeriods) playPeriodEntrance();
+  } else {
+    periodHost.querySelectorAll("[data-level-pool]").forEach((button) => {
+      const active = button.dataset.levelPool === activePool;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+  }
+  const balanceSelected = String(activePool).startsWith("deepseek-balance-");
+  $("balanceRangeSwitch").hidden = !balanceSelected;
+  $("balanceRangeSwitch").querySelectorAll("[data-balance-range]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.balanceRange === (settings.balanceRange || "day"));
+  });
+  scheduleGliderSync();
+}
+
+let levelModelMarkup = "";
+
+function renderLevelApiUsage(timeline) {
+  const usage = timeline?.cycleApiUsage;
+  const panel = $("levelApiUsage");
+  panel.hidden = timeline?.kind === "balance" || !timeline?.cycle;
+  const consumed = $("levelApiConsumption");
+  const capacity = $("levelApiCapacity");
+  const local = usage?.scope === "local";
+  $("levelApiConsumptionLabel").textContent = local ? "同期本机 API 消耗" : "周期 API 等效消耗";
+  const partial = usage?.pricedRecords < usage?.totalRecords;
+  const estimatedStart = usage?.estimatedStart ?? Boolean(timeline?.cycle?.reference?.estimated);
+  const scopeNote = usage?.modelGroup ? "按所选模型组汇总同期本机记录，账号归属未知。"
+    : local ? "按所选周期的时间范围汇总本机记录，账号或共享池归属未知。" : "累计所选周期的官方 API 费用。";
+  consumed.textContent = usage?.cents == null ? "—" : `${partial || estimatedStart ? "≈" : ""}${formatUsd(usage.cents)}`;
+  consumed.title = usage?.cents == null ? "该周期暂无可归属的官方 API 费用"
+    : `${scopeNote}${timeline.pool === "cursor-weekly" ? "仅含 Cursor 模型的订阅内用量。" : ""}${partial ? "仅计入已有费率的记录。" : ""}${estimatedStart ? "周期起点为推算值。" : ""}`;
+  capacity.textContent = usage?.theoreticalCents == null ? "—" : `≈${formatUsd(usage.theoreticalCents)}`;
+  capacity.title = usage?.theoreticalCents != null
+    ? `${local ? "该模型组同期本机 API 等效消耗" : "周期 API 等效消耗"} ÷ 官方已用 ${formatCursorPct(usage.usedPercent)}。比例采样于 ${formatDateTime(usage.sampledAt)}。${usage.modelGroup ? "估算受本机用量覆盖和账号归属影响。" : ""}${usage.hasLaterUsage ? "总消耗包含采样后发生的用量。" : ""}${partial ? "部分请求未计价。" : ""}`
+    : local && !usage.modelGroup ? "理论总额度需要可归属到该订阅额度池的请求记录"
+    : "需要大于 0 的 API 消耗和官方已用比例";
+
+  const groups = chartModelGroups(usage?.models).filter((row) => row.costCents > 0)
+    .sort((a, b) => b.costCents - a.costCents || a.label.localeCompare(b.label, "zh-CN"));
+  const progress = usage?.theoreticalCents > 0 ? usage.usedPercent : 100;
+  let offset = 0;
+  const markup = groups.length ? `<svg viewBox="0 0 100 10" preserveAspectRatio="none" role="group" aria-label="${progress < 100 ? "各模型消耗与周期已用进度" : "各模型占周期已计价消耗的比例"}">
+    ${groups.map((row, index) => {
+      const share = row.costCents / usage.cents * 100;
+      const width = share * progress / 100;
+      const dollars = row.costCents / 100;
+      const amount = dollars < .000001 ? "<$0.000001" : `$${dollars.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+      const detail = `占周期已计价消耗 ${formatPct(share)}${row.unpriced ? " · 另有未计价记录" : ""}`;
+      const rect = `<rect x="${offset}" width="${width}" y="0" height="10" fill="${modelPaletteColor(index)}"
+        tabindex="0" role="img" data-level-model="${escapeHtml(row.label)}" data-amount="${escapeHtml(amount)}"
+        data-detail="${escapeHtml(detail)}" aria-label="${escapeHtml(`${row.label}，${amount}，${detail}`)}"></rect>`;
+      offset += width;
+      return rect;
+    }).join("")}</svg>` : usage?.cents === 0 ? "已计价费用为 $0.00" : "暂无已计价用量";
+  if (markup !== levelModelMarkup) {
+    levelModelMarkup = markup;
+    $("levelModelBar").innerHTML = markup;
+    if (chartTooltipVisible) hideChartTooltip();
+  }
+}
+
+function renderLevelChart() {
+  const timeline = currentLevelTimeline();
   const pools = timeline?.pools || [];
   const balanceMode = timeline?.kind === "balance";
   $("balanceRangeSwitch").hidden = !balanceMode;
@@ -2147,26 +2473,25 @@ function renderLevels() {
   $("levelFootnote").textContent = balanceMode ? (timeline.reconstructedCount
     ? "历史每日余额按官方充值、赠送与扣款账单回算，并与当前钱包核对；日内曲线不代表实际扣款时间。后续数据来自实时查询，余额包含整个账户的消费。"
     : "余额从首次成功查询开始记录，未采集的时间没有历史数据。余额变化含充值、赠送及其他设备消费，不等同于本机消费。") : "曲线来自每次刷新写入的额度采样；当前点会叠加上一次同步结果。";
-  const activePool = timeline?.pool || settings.quotaLevelPool;
-  $("levelPoolSwitch").innerHTML = pools.map((pool) => {
-    const active = pool.id === activePool;
-    const label = pool.label.replace(/^(Cursor|Codex|Claude|Devin|DeepSeek)\s+/, "");
-    const source = pool.source || (String(pool.id).startsWith("other-") ? "cursor" : String(pool.id).split("-")[0]);
-    return `<button type="button" class="lv-pool${active ? " active" : ""}" data-level-pool="${escapeHtml(pool.id)}" aria-pressed="${active}" title="${escapeHtml(pool.label)}${pool.hasData ? "" : " · 暂无采样"}"${pool.hasData ? "" : " disabled"}>${sourceLogoHtml(source)}${escapeHtml(label)}</button>`;
-  }).join("");
   const cycles = timeline?.cycles || [];
   $("levelCycleSelect").innerHTML = cycles.length
     ? cycles.map((cycle) => `<option value="${escapeHtml(cycle.key)}"${cycle.key === timeline.cycle?.key ? " selected" : ""}>${escapeHtml(cycle.label)}</option>`).join("")
     : `<option value="">暂无周期</option>`;
   $("levelSubtitle").textContent = timeline?.cycle
     ? `${pools.find((pool) => pool.id === timeline.pool)?.label || "额度池"} · ${timeline.cycle.label}`
-    : "各账期内剩余额度变化";
-  const start = timeline?.cycle?.startRemaining;
+    : currentProvider() && !activeLevelPool() ? "该供应商暂无额度或余额历史" : "各账期内剩余额度变化";
+  const antigravity = timeline?.pool?.startsWith("antigravity-");
+  const opening = timeline?.cycle?.openingFullSample;
+  const start = opening?.remainingPercent ?? timeline?.cycle?.startRemaining;
   const end = timeline?.cycle?.endRemaining;
   const formatLevel = (value) => value == null ? "—" : balanceMode ? formatBalance(value, timeline.currency) : formatCursorPct(value);
+  $("levelStartLabel").textContent = antigravity ? (opening ? "首次用量前" : "首个采样") : "周期起点";
   $("levelStart").textContent = formatLevel(start);
+  $("levelStart").title = opening ? `${formatDateTime(opening.at)} 的官方满额采样`
+    : antigravity && timeline?.series?.length ? `${formatDateTime(timeline.series[0].at)} 的官方采样` : "";
   $("levelTotal").textContent = formatLevel(end);
-  $("levelEndLabel").textContent = Number(timeline?.cycle?.endAt) > Date.now() ? "最新" : "周期末";
+  $("levelEndLabel").textContent = timeline?.cycle?.current || Number(timeline?.cycle?.endAt) > Date.now() ? "最新" : "周期末";
+  renderLevelApiUsage(timeline);
   const sampleCount = timeline?.sampleCount ?? (timeline?.series?.filter((point) => !point.projected).length || 0);
   $("levelPeak").textContent = sampleCount
     ? `${sampleCount} 个${balanceMode ? "数据" : "采样"}点`
@@ -2188,13 +2513,35 @@ function renderLevels() {
   } else {
     $("levelPaceLabel").textContent = `匀速应剩${reference?.estimated ? "（起点推算）" : ""}`;
     paceNode.textContent = pace == null ? "—" : formatCursorPct(pace);
-    paceNode.title = pace == null ? "周期结束时间未知，无法给出匀速参考"
+    paceNode.title = pace == null ? "周期起止时间未能确认，无法给出匀速参考"
       : `最新采样 ${formatDateTime(lastSample.at)} 时按匀速使用应剩 ${formatCursorPct(pace)}；${Number(end) >= pace ? "实际剩余高于参考" : "实际剩余低于参考"}`;
   }
   $("uniformLegend").hidden = !reference;
+  const startNote = reference?.basis === "previous-reset" ? " 周期起点采用同额度池的上一次重置时间。"
+    : reference?.basis === "subscription-month" ? " 周期起点由下次重置时间按订阅月倒推。"
+    : reference?.estimated ? " 周期起点按常规周期长度推算。" : "";
   $("uniformNote").textContent = reference
-    ? `${timeline.cycle.interrupted ? `本周期于 ${formatDateTime(timeline.cycle.endAt)} 提前重置，原定结束时间为 ${formatDateTime(timeline.cycle.scheduledEndAt)}。` : ""}虚线为匀速使用参考：${formatDateTime(reference.startAt)} 的 100% → ${formatDateTime(reference.endAt)} 的 0%。仅显示已有采样的时间范围。${reference.estimated ? " 周期起点按常规周期长度推算。" : ""}`
-    : balanceMode ? `${timeline.change == null ? "至少两个采样点后显示变化额。" : `已采样期间净变化 ${timeline.change >= 0 ? "+" : ""}${formatBalance(timeline.change, timeline.currency)}。`} 日、周、月、年按本机自然周期统计，周一为每周起点。` : "周期结束时间未知，暂不显示匀速参考线。";
+    ? `${timeline.cycle.interrupted ? `本周期于 ${formatDateTime(timeline.cycle.endAt)} 提前重置，原定结束时间为 ${formatDateTime(timeline.cycle.scheduledEndAt)}。` : ""}虚线为匀速使用参考：${formatDateTime(reference.startAt)} 的 100% → ${formatDateTime(reference.endAt)} 的 0%。仅显示已有采样的时间范围。${startNote}`
+    : balanceMode ? `${timeline.change == null ? "至少两个采样点后显示变化额。" : `已采样期间净变化 ${timeline.change >= 0 ? "+" : ""}${formatBalance(timeline.change, timeline.currency)}。`} 日、周、月、年按本机自然周期统计，周一为每周起点。`
+    : opening ? "空心点是首次用量前的官方满额采样，实线从首次用量后的采样开始。"
+    : antigravity && timeline?.cycle?.scheduledEndAt ? "本周期首次用量前缺少满额采样，曲线从已取得的首个采样开始。"
+    : "周期起止时间未能确认，暂不显示匀速参考线。";
+}
+
+function renderLevels() {
+  renderLevelControls();
+  renderLevelChart();
+}
+
+function scheduleLevelChart(request) {
+  const frame = ++levelChartFrame;
+  // Let the provider and period transitions paint before the chart is built.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (frame !== levelChartFrame || request !== quotaTimelineRequest || visibleTab() !== "levels") return;
+      renderLevelChart();
+    });
+  });
 }
 
 function eventCostCents(event) {
@@ -2203,8 +2550,9 @@ function eventCostCents(event) {
 
 function renderEvents() {
   const page = eventPage;
+  const source = providerScope() || settings.eventSource || "all";
   $("eventSourceSwitch").querySelectorAll("[data-event-source]").forEach((button) => {
-    button.classList.toggle("active", button.dataset.eventSource === (settings.eventSource || "all"));
+    button.classList.toggle("active", button.dataset.eventSource === source);
   });
   if (!page) {
     $("eventCount").textContent = "读取中";
@@ -2215,7 +2563,7 @@ function renderEvents() {
   }
   $("eventCount").textContent = `${formatInteger(page.total)} ${page.events.some((event) => event.pool === "deepseek-platform-daily") ? "条记录" : "次"}`;
   $("eventSubtitle").textContent = page.total ? `第 ${page.offset + 1}–${Math.min(page.offset + page.events.length, page.total)} 条` : "没有匹配的请求";
-  const animate = viewEntrance("events", JSON.stringify([settings.eventSource || "all", eventQueryDraft, page.offset, page.total > 0, Boolean(windowState.fullscreen)]));
+  const animate = viewEntrance("events", JSON.stringify([source, eventQueryDraft, page.offset, page.total > 0, Boolean(windowState.fullscreen)]));
   let day = "";
   const today = new Date();
   const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
@@ -2250,7 +2598,7 @@ function renderEvents() {
           <div class="ev-title"><b title="${escapeHtml(model)}">${escapeHtml(model)}</b>
             <div class="ev-meta"><span>${time}</span><span>${sourceName(event.source)}</span>${daily ? `<span>官方日汇总 · ${formatInteger(event.count)} 次请求</span>` : ""}<span class="speed-pill ${speed.className}" title="${escapeHtml(speedEvidence)}">${speed.text}</span></div>
           </div>
-          <div class="ev-cost"><b>${escapeHtml(cost)}</b><small>${event.billingKind === "estimated" ? "估算 · " : ""}美元等效</small></div>
+          <div class="ev-cost"><b>${escapeHtml(cost)}</b><small>${event.pricingStatus === "official-api-standard" && event.fastKnown === false ? "API · Standard" : "API 费用"}</small></div>
           <div class="ev-comp">${compositionBarHtml(event)}<div class="ev-tokens">${tokens}</div>${billing}</div>
         </div>
       </article>`;
@@ -2277,13 +2625,16 @@ function formatRate(value) {
 
 function renderPricing() {
   const catalog = pricingCatalog;
+  const source = providerScope() || settings.pricingSource || "all";
   if (!catalog) {
     $("pricingCount").textContent = "读取中";
+    $("pricingSubtitle").textContent = "正在读取价目表";
+    $("pricingNote").textContent = "";
     $("pricingList").innerHTML = `<div class="empty-state">正在读取价目表…</div>`;
     return;
   }
   $("pricingSourceSwitch").querySelectorAll("[data-pricing-source]").forEach((button) => {
-    button.classList.toggle("active", button.dataset.pricingSource === (settings.pricingSource || "all"));
+    button.classList.toggle("active", button.dataset.pricingSource === source);
   });
   const snapshots = catalog.snapshots || [];
   $("pricingSnapshotSelect").innerHTML = snapshots.length
@@ -2294,10 +2645,7 @@ function renderPricing() {
     }).join("")
     : `<option value="">尚无已保存的价目表</option>`;
   $("pricingCount").textContent = `${formatInteger(catalog.rows?.length || 0)} 档`;
-  $("pricingSubtitle").textContent = catalog.snapshot
-    ? `${catalog.snapshot.status === "remote" || catalog.snapshot.status === "official" ? "官方" : "内置"}价目 · ${catalog.snapshot.modelCount} 个模型`
-    : "按模型与 Fast / 非 Fast 分档";
-  $("pricingNote").textContent = `${["all", "kimi"].includes(settings.pricingSource) ? "Kimi 官方 API 原价等值（美元 / 百万 Token，2026-10-24 核验）：K3.1 Pro / Highspeed 来自中文官网最新价格组件；K3、K2.7 Code / HighSpeed、K2.6 来自开放平台完整价格表。不套用订阅额度倍率。K3 写缓存 5min / 1h 分开计费，TTL 未知或对应费率未知时不计价；K3.1 的 1h 写缓存价未确认。K2.8 Preview 尚未查到独立官方 Token 标价，保持未计价。非订阅实收。 " : ""}${catalog.snapshot?.note || "价格单位为每百万 Token 美元。"}${["all", "devin"].includes(settings.pricingSource) ? " Devin 显示模型原价等值，SWE-2 写缓存按输入价估算；免费活动与额度扣费以服务端实际数据为准。" : ""}`;
+  $("pricingNote").textContent = source === "antigravity" ? ANTIGRAVITY_USAGE_NOTE : "官方 API 价格（美元 / 百万 Token）。缓存写入按保留时长列价。费率未知时显示未计价。";
   // Consecutive tiers of the same source + model share one card; catalog order is preserved.
   const groups = [];
   for (const row of catalog.rows || []) {
@@ -2305,8 +2653,11 @@ function renderPricing() {
     if (last && last.source === row.source && last.model === row.model) last.rows.push(row);
     else groups.push({ source: row.source, model: row.model, rows: [row] });
   }
+  $("pricingSubtitle").textContent = catalog.snapshot
+    ? `${catalog.snapshot.status === "remote" || catalog.snapshot.status === "official" ? "官方" : "内置"}价目 · ${source === "all" ? catalog.snapshot.modelCount : groups.length} 个模型`
+    : "按模型与 Fast / 非 Fast 分档";
   const rate = (value) => `<b class="${value != null && Number(value) === 0 ? "zero" : ""}">${escapeHtml(formatRate(value))}</b>`;
-  const animate = viewEntrance("pricing", JSON.stringify([settings.pricingSource || "all", catalog.selectedId, Boolean(windowState.fullscreen)]));
+  const animate = viewEntrance("pricing", JSON.stringify([source, catalog.selectedId, Boolean(windowState.fullscreen)]));
   $("pricingList").classList.toggle("animate", animate);
   $("pricingList").innerHTML = groups.length
     ? `<div class="pr-head pr-cols" aria-hidden="true"><span>$ / 百万 Token</span><span>输入</span><span>输出</span><span>写缓存</span><span>读缓存</span></div>
@@ -2314,7 +2665,7 @@ function renderPricing() {
         <header>${modelLogoHtml(group.model)}<b>${escapeHtml(window.ModelDisplay.format(group.model, { precision: "coarse" }))}</b><small>${sourceName(group.source)}</small></header>
         ${group.rows.map((row) => `<div class="pr-tier pr-cols" role="group" aria-label="${escapeHtml(`${row.speedLabel} · ${row.contextLabel}：输入 ${formatRate(row.input)}，输出 ${formatRate(row.output)}，写缓存 ${formatRate(row.cacheWrite)}，读缓存 ${formatRate(row.cacheRead)}`)}">
           <span class="pr-tier-name"><span class="speed-pill ${row.speed === "fast" ? "fast" : "normal"}">${escapeHtml(row.speedLabel)}</span><small>${escapeHtml(row.contextLabel)}</small></span>
-          ${rate(row.input)}${rate(row.output)}<span class="pr-cache-rate">${rate(row.cacheWrite)}${row.cacheWrite1h != null ? `<small>1h ${formatRate(row.cacheWrite1h)}</small>` : ""}</span>${rate(row.cacheRead)}
+          ${rate(row.input)}${rate(row.output)}<span class="pr-cache-rate">${rate(row.cacheWrite)}${row.cacheWrite1h != null ? `<small>1h ${formatRate(row.cacheWrite1h)}</small>` : ""}${row.cacheWrite12h != null ? `<small>12h ${formatRate(row.cacheWrite12h)}</small>` : ""}</span>${rate(row.cacheRead)}
         </div>`).join("")}
       </article>`).join("")}`
     : `<div class="empty-state">这份价目表里没有可展示的档位</div>`;
@@ -2322,34 +2673,156 @@ function renderPricing() {
 
 function renderActiveView(d) {
   if (!d) return;
-  if (settings.compact && !windowState.fullscreen && !settings.orbMode) { renderOverview(d); return; }
-  if (settings.activeTab === "models") renderModels(d);
-  else if (settings.activeTab === "trends") renderTrends(d);
-  else if (settings.activeTab === "levels") renderLevels();
-  else if (settings.activeTab === "events") renderEvents();
-  else if (settings.activeTab === "pricing") renderPricing();
-  else renderOverview(d);
+  switch (visibleTab()) {
+    case "models": renderModels(d); break;
+    case "trends": renderTrends(d); break;
+    case "levels": renderLevels(); break;
+    case "events": renderEvents(); break;
+    case "pricing": renderPricing(); break;
+    default: renderOverview(d);
+  }
+}
+
+const tabButtons = [...document.querySelectorAll(".tab")];
+const tabs = ["overview", "models", "trends", "levels", "events", "pricing", "receipt"];
+let providerTab = "overview";
+let renderedNavigation = {};
+
+function providerScope() {
+  if (!windowState.fullscreen || settings.fullscreenLayout !== "providers") return null;
+  return OVERVIEW_SOURCES.includes(settings.fullscreenProvider) ? settings.fullscreenProvider : "all";
+}
+
+function currentProvider() {
+  const scope = providerScope();
+  return scope === "all" ? null : scope;
+}
+
+function providerLogo(source) {
+  if (source !== "all") return overviewLogo(source);
+  const overviewIcon = tabButtons.find((button) => button.dataset.tab === "overview")?.querySelector("svg");
+  return `<span class="provider-all-icon" aria-hidden="true">${overviewIcon?.outerHTML || ""}</span>`;
+}
+
+function visibleTab() {
+  if (!windowState.fullscreen && (settings.compact || settings.orbMode)) return "overview";
+  if (providerScope()) return providerTab;
+  return tabs.includes(settings.activeTab) ? settings.activeTab : "overview";
+}
+
+function providerHealth(source) {
+  const d = snapshot.data;
+  const state = d?.sourceStatus?.[source];
+  if (state?.cached || (d && snapshot.cached)) return ["cached", "使用缓存"];
+  if (snapshot.loading || state?.pending) return ["pending", "等待同步"];
+  if (state?.ok) return ["ready", "已同步"];
+  if (d?.sources?.[source]?.eventCount || d?.[source === "cursor" ? "cursorModels" : source]) return ["history", "有本地数据"];
+  return ["offline", "暂未连接"];
+}
+
+function renderProviderNavigation(scope) {
+  $("dashboardLayoutSwitch").hidden = !windowState.fullscreen;
+  document.body.classList.toggle("provider-layout", Boolean(scope));
+  $("providerSidebar").hidden = !scope;
+  $("providerHeading").hidden = !scope;
+  $("dashboardLayoutSwitch").querySelectorAll("button").forEach((button) => {
+    button.setAttribute("aria-pressed", String(button.dataset.dashboardLayout === (scope ? "providers" : "features")));
+  });
+  if (!scope) return;
+  $("providerNav").querySelectorAll("button").forEach((button) => {
+    const source = button.dataset.providerSource;
+    button.setAttribute("aria-current", source === scope ? "page" : "false");
+    if (source === "all") return;
+    const [tone, label] = providerHealth(source);
+    const status = button.querySelector(".provider-status-dot");
+    status.dataset.tone = tone;
+    button.title = `${sourceName(source)} · ${label}`;
+    button.setAttribute("aria-label", button.title);
+  });
+  if (scope !== renderedNavigation.scope) {
+    $("providerNav").querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  const heading = $("providerHeading");
+  const source = currentProvider();
+  const d = snapshot.data;
+  const item = source && d ? overviewProviders[source](d) : null;
+  const name = source ? sourceName(source) : "全部供应商";
+  const subtitle = item?.sub || (source ? "用量与订阅详情" : "跨供应商用量与额度概览");
+  const [tone, label] = source ? providerHealth(source) : [];
+  const status = source ? `<span class="provider-heading-status"><i class="provider-status-dot" data-tone="${tone}"></i>${label}</span>` : "";
+  const icon = providerLogo(scope);
+  const html = `${icon}<div class="provider-heading-copy"><h2>${escapeHtml(name)}</h2><p>${escapeHtml(subtitle)}</p></div>${status}`;
+  heading.dataset.provider = scope;
+  if (heading.innerHTML !== html) heading.innerHTML = html;
+}
+
+function renderNavigation() {
+  const scope = providerScope();
+  const visible = visibleTab();
+  const scopeChanged = scope !== renderedNavigation.scope;
+  renderProviderNavigation(scope);
+  if (!scopeChanged && visible === renderedNavigation.tab) return;
+  if (scopeChanged) {
+    const receipt = $("receiptView");
+    if (scope) receipt.dataset.providerSource = scope;
+    else delete receipt.dataset.providerSource;
+    clearTimeout(eventSearchTimer);
+    eventQueries.set(renderedNavigation.scope, eventQueryDraft);
+    eventQueryDraft = eventQueries.get(scope) || "";
+    $("eventSearch").value = eventQueryDraft;
+    eventPage = null;
+    eventPageRequest += 1;
+    pricingCatalog = null;
+    pricingCatalogRequest += 1;
+    quotaTimelineRequest += 1;
+    quotaTimeline = snapshot.data?.quotaTimeline || null;
+    selectedCycleKey = null;
+  }
+  renderedNavigation = { scope, tab: visible };
+  hideChartTooltip();
+  for (const button of tabButtons) {
+    button.classList.toggle("active", button.dataset.tab === visible);
+    button.setAttribute("aria-current", button.dataset.tab === visible ? "page" : "false");
+  }
+  document.querySelectorAll(".view").forEach((view) => {
+    const active = view.id === `${visible}View`;
+    view.classList.toggle("active", active);
+    if (active && !reducedMotion() && !document.hidden) {
+      view.classList.remove("view-enter");
+      void view.offsetWidth;
+      view.classList.add("view-enter");
+    } else {
+      view.classList.remove("view-enter");
+    }
+  });
+  scheduleGliderSync();
+  if (scope) $(`${visible}View`).scrollTop = 0;
+  if (visible === "models") modelViewKey = "";
+  viewMotion = {};
+  if (visible === "levels") loadQuotaTimeline();
+  if (visible === "events") loadEventPage(0);
+  if (visible === "pricing") loadPricingCatalog();
 }
 
 function setActiveTab(tab, persist = false) {
-  const valid = ["overview", "models", "trends", "levels", "events", "pricing", "receipt"].includes(tab) ? tab : "overview";
-  settings.activeTab = valid;
-  const visible = settings.compact && !windowState.fullscreen && !settings.orbMode ? "overview" : valid;
-  if (valid !== "trends" && valid !== "levels") hideChartTooltip();
-  document.querySelectorAll(".tab").forEach((button) => {
-    button.classList.toggle("active", button.dataset.tab === visible);
-    button.setAttribute("aria-current", button.dataset.tab === visible ? "page" : "false");
-  });
-  document.querySelectorAll(".view").forEach((view) => view.classList.toggle("active", view.id === `${visible}View`));
-  if (persist) {
-    if (valid === "models") modelViewKey = "";
-    viewMotion = {};
-    window.widget.saveSettings({ activeTab: valid });
-    if (valid === "levels") loadQuotaTimeline();
-    if (valid === "events") loadEventPage(0);
-    if (valid === "pricing") loadPricingCatalog();
-    renderActiveView(snapshot.data);
+  if (!tabs.includes(tab)) return;
+  if (providerScope()) providerTab = tab;
+  else {
+    settings.activeTab = tab;
+    if (persist) window.widget.saveSettings({ activeTab: tab });
   }
+  renderNavigation();
+  renderActiveView(snapshot.data);
+}
+
+function selectFullscreenProvider(source) {
+  if (source === providerScope()) return;
+  providerTab = "overview";
+  settings.fullscreenProvider = source;
+  settings.fullscreenLayout = "providers";
+  window.widget.saveSettings({ fullscreenProvider: source, fullscreenLayout: "providers" });
+  renderNavigation();
+  renderActiveView(snapshot.data);
 }
 
 function renderStatus() {
@@ -2362,6 +2835,7 @@ function renderStatus() {
       : '<b>暂时无法同步</b><p>请确认本机已有 Cursor 登录或 Codex 会话，然后点击顶栏刷新重试。</p>';
     $("planBadge").textContent = snapshot.loading ? "连接中" : "待同步";
     $("planLine").textContent = snapshot.loading ? "正在读取本机用量" : "等待可用数据";
+    $("planLine").title = "";
   }
   const dot = $("liveDot");
   $("refreshBtn").classList.toggle("spinning", syncing);
@@ -2385,10 +2859,10 @@ function renderStatus() {
   const cursorState = d?.sourceStatus?.cursor;
   const codexState = d?.sourceStatus?.codex;
   const claudeState = d?.sourceStatus?.claude;
-  if (cursorState?.ok === false || codexState?.ok === false || d?.sourceStatus?.devin?.ok === false || d?.sourceStatus?.kimi?.ok === false) dot.className = "live-dot warning";
+  if (cursorState?.ok === false || codexState?.ok === false || d?.sourceStatus?.devin?.ok === false || d?.sourceStatus?.kimi?.ok === false || d?.sourceStatus?.zcode?.ok === false || d?.sourceStatus?.antigravity?.ok === false) dot.className = "live-dot warning";
   const cursorText = cursorState?.ok ? "Cursor 云端" : cursorState?.cached ? "Cursor 本地缓存" : null;
   const localText = [codexState?.ok && "Codex", claudeState?.ok && "Claude Code", d?.deepseek && "DeepSeek Harness"].filter(Boolean).join(" / ");
-  const sourceText = [cursorText, localText && `${localText} 本机`, d?.kimi && `Kimi Code${d.kimi.subscription?.cached ? " 缓存" : ""}`, d?.devin && `Devin${d.devin.subscription?.cached ? " 缓存" : ""}`].filter(Boolean).join(" + ") || "本地缓存";
+  const sourceText = [d?.antigravity && `Antigravity${d.antigravity.subscription?.cached ? " 缓存" : ""}`, d?.zcode && `ZCode${d.zcode.subscription?.cached ? " 缓存" : ""}`, cursorText, localText && `${localText} 本机`, d?.kimi && `Kimi Code${d.kimi.subscription?.cached ? " 缓存" : ""}`, d?.devin && `Devin${d.devin.subscription?.cached ? " 缓存" : ""}`].filter(Boolean).join(" + ") || "本地缓存";
   $("statusText").textContent = `${sourceText} · ${timeAgo(d?.fetchedAt)}`;
   const seconds = Math.max(0, Math.ceil(((d?.fetchedAt || Date.now()) + Number(settings.intervalMs || 30_000) - Date.now()) / 1000));
   $("syncCountdown").textContent = seconds > 0 ? `${seconds}s 后刷新` : "等待同步";
@@ -2396,13 +2870,35 @@ function renderStatus() {
 
 function renderSourceHealth() {
   const status = snapshot.data?.sourceStatus || {};
-  $("sourceHealth").innerHTML = `<b>数据来源</b>${["cursor", "codex", "claude", "deepseek", "devin", "kimi"].map((source) => {
+  $("sourceHealth").innerHTML = `<b>数据来源</b>${["cursor", "codex", "claude", "deepseek", "devin", "kimi", "zcode", "antigravity"].map((source) => {
     const state = status[source];
-    const label = source === "kimi" ? "Kimi Code 订阅 / 本机" : source === "devin" ? "Devin 订阅 / 本机" : source === "cursor" ? "Cursor 云端" : `${sourceName(source)} 本机`;
+    const label = source === "antigravity" ? "Antigravity 本机订阅" : source === "zcode" ? "ZCode 订阅 / 本机" : source === "kimi" ? "Kimi Code 订阅 / 本机" : source === "devin" ? "Devin 订阅 / 本机" : source === "cursor" ? "Cursor 云端" : `${sourceName(source)} 本机`;
     const healthy = snapshot.ok && state?.ok;
     const text = snapshot.loading ? "同步中" : state?.cached ? "使用缓存" : healthy ? "已同步" : "暂不可用";
-    return `<div><span>${label}</span><strong class="${healthy ? "healthy" : "warning"}">${text}</strong>${["deepseek", "devin", "kimi"].includes(source) && state?.error ? `<small>${escapeHtml(state.error)}</small>` : ""}</div>`;
+    return `<div><span>${label}</span><strong class="${healthy ? "healthy" : "warning"}">${text}</strong>${["deepseek", "devin", "kimi", "zcode", "antigravity"].includes(source) && state?.error ? `<small>${escapeHtml(state.error)}</small>` : ""}</div>`;
   }).join("")}<small>${snapshot.data?.fetchedAt ? `最近采集 ${escapeHtml(formatDateTime(snapshot.data.fetchedAt))}` : "等待首次采集"} · 历史 ${formatInteger(snapshot.data?.persistence?.count || 0)} 条<br>缓存可能滞后；同步失败不会删除已保存的历史。可点顶栏刷新重试。</small>`;
+}
+
+function renderPlanHeader(d) {
+  const sourceCount = [d.cursorModels, d.codex, d.claude, d.deepseek, d.devin, d.kimi, d.zcode, d.antigravity].filter(Boolean).length;
+  $("planBadge").textContent = sourceCount > 1 ? `${sourceCount} 源` : d.codex ? "Codex" : d.claude ? "Claude Code" : d.deepseek ? "DeepSeek" : d.antigravity ? "Antigravity" : d.zcode ? "ZCode" : d.kimi ? "Kimi Code" : d.devin ? "Devin" : d.planName || "Cursor";
+  const accountParts = [];
+  const withPlan = (name, planName) => {
+    const plan = typeof planName === "string" ? planName.trim() : "";
+    return plan.startsWith(name) ? plan : `${name} ${plan || "（套餐未知）"}`;
+  };
+  if (d.email) accountParts.push(displayEmail(d.email));
+  if (d.cursorModels) accountParts.push(`Cursor ${d.planName || ""}`.trim());
+  if (d.codex) accountParts.push(`Codex ${d.codex.planName || ""}`.trim());
+  if (d.claude) accountParts.push("Claude Code");
+  if (d.deepseek) accountParts.push("DeepSeek Harness");
+  if (d.devin) accountParts.push(withPlan("Devin", d.devin.planName));
+  if (d.antigravity) accountParts.push(withPlan("Antigravity", d.antigravity.planName));
+  if (d.zcode) accountParts.push(withPlan("ZCode", d.zcode.planName));
+  if (d.kimi) accountParts.push(withPlan("Kimi Code", d.kimi.planName));
+  const text = accountParts.join(" · ") || "本机用量历史";
+  $("planLine").textContent = text;
+  $("planLine").title = text;
 }
 
 function render() {
@@ -2437,28 +2933,62 @@ function render() {
   $("opacity").value = Math.round((settings.opacity ?? 0.96) * 100);
   $("intervalSelect").value = String(settings.intervalMs || 30_000);
   $("modelRangeSelect").value = settings.modelRange || "month1";
-  setActiveTab(settings.activeTab, false);
+  renderNavigation();
   renderStatus();
   if (smartPanelOpen) renderSourceHealth();
   const d = snapshot.data;
   renderOrb(d);
   if (!d) return;
   if (d.modelUsage?.key === settings.modelRange && modelUsage?.key !== settings.modelRange) modelUsage = d.modelUsage;
-  const sourceCount = [d.cursorModels, d.codex, d.claude, d.deepseek, d.devin, d.kimi].filter(Boolean).length;
-  $("planBadge").textContent = sourceCount > 1 ? `${sourceCount} 源` : d.codex ? "Codex" : d.claude ? "Claude Code" : d.deepseek ? "DeepSeek" : d.kimi ? "Kimi Code" : d.devin ? "Devin" : d.planName || "Cursor";
-  const accountParts = [];
-  if (d.email) accountParts.push(displayEmail(d.email));
-  if (d.cursorModels) accountParts.push(`Cursor ${d.planName || ""}`.trim());
-  if (d.codex) accountParts.push(`Codex ${d.codex.planName || ""}`.trim());
-  if (d.claude) accountParts.push("Claude Code");
-  if (d.deepseek) accountParts.push("DeepSeek Harness");
-  if (d.kimi) accountParts.push(`Kimi Code ${d.kimi.planName}`);
-  if (d.devin) accountParts.push(`Devin ${d.devin.planName}`);
-  $("planLine").textContent = accountParts.join(" · ") || "本机用量历史";
+  renderPlanHeader(d);
   $("priceBtn").title = d.pricing?.fetchedAt
     ? `手动更新官方价目表 · 当前 ${new Date(d.pricing.fetchedAt).toLocaleString("zh-CN")}`
     : "手动更新官方价目表";
   if (!orbMode) renderActiveView(d);
+  scheduleGliderSync();
+}
+
+let gliderFrame = null;
+function syncGlider(container, activeSelector, instant = false) {
+  if (!container?.classList || !container.style || typeof container.querySelector !== "function") return;
+  const active = container.querySelector(activeSelector);
+  if (!active || !(active.offsetWidth > 0)) {
+    container.style.setProperty("--glider-o", "0");
+    return;
+  }
+  const firstInit = !container.classList.contains("has-glider");
+  if (firstInit) container.classList.add("has-glider");
+  if (firstInit || instant) container.classList.add("glider-instant");
+  const isUnderline = document.body.classList.contains("provider-layout") && container.classList.contains("tabs");
+  const x = active.offsetLeft;
+  const w = active.offsetWidth;
+  container.style.setProperty("--glider-x", `${x}px`);
+  container.style.setProperty("--glider-w", `${w}px`);
+  if (!isUnderline) {
+    container.style.setProperty("--glider-y", `${active.offsetTop}px`);
+    container.style.setProperty("--glider-h", `${active.offsetHeight}px`);
+  }
+  container.style.setProperty("--glider-o", "1");
+  if (firstInit || instant) {
+    void container.offsetWidth;
+    container.classList.remove("glider-instant");
+  }
+}
+
+function syncAllGliders(instant = false) {
+  if (typeof document.querySelectorAll !== "function") return;
+  document.querySelectorAll(".tabs, .segmented, .orb-mode-switch").forEach((container) => {
+    syncGlider(container, "button.active", instant);
+  });
+  syncGlider($("dashboardLayoutSwitch"), 'button[aria-pressed="true"]', instant);
+}
+
+function scheduleGliderSync(instant = false) {
+  if (gliderFrame !== null) cancelAnimationFrame(gliderFrame);
+  gliderFrame = requestAnimationFrame(() => {
+    gliderFrame = null;
+    syncAllGliders(instant);
+  });
 }
 
 function scheduleRender() {
@@ -2518,29 +3048,55 @@ function applyWindowState(next) {
   scheduleRender();
 }
 
+let smartPanelCloseTimer = null;
 function setSmartPanel(open) {
+  clearTimeout(smartPanelCloseTimer);
+  smartPanelCloseTimer = null;
   smartPanelOpen = Boolean(open);
-  $("smartPanel").hidden = !smartPanelOpen || Boolean(settings.orbMode);
+  const panel = $("smartPanel");
+  const shouldShow = smartPanelOpen && !settings.orbMode;
   $("smartBtn").classList.toggle("active", smartPanelOpen || settings.privacyMode);
   $("smartBtn").setAttribute("aria-expanded", String(smartPanelOpen));
   document.querySelectorAll(".shell > header, .sync-strip, .tabs, main.content, footer").forEach((element) => { element.inert = smartPanelOpen; });
-  if (smartPanelOpen) {
+  if (shouldShow) {
+    panel.classList.remove("closing");
+    panel.hidden = false;
     previousPanelFocus = document.activeElement;
     renderSourceHealth();
     $("smartCloseBtn").focus();
-  } else if (previousPanelFocus?.isConnected) previousPanelFocus.focus();
+  } else {
+    if (!panel.hidden && !reducedMotion() && !settings.orbMode && typeof setTimeout === "function") {
+      panel.classList.add("closing");
+      smartPanelCloseTimer = setTimeout(() => {
+        smartPanelCloseTimer = null;
+        if (!smartPanelOpen) {
+          panel.classList.remove("closing");
+          panel.hidden = true;
+        }
+      }, 175);
+    } else {
+      panel.classList.remove("closing");
+      panel.hidden = true;
+    }
+    if (previousPanelFocus?.isConnected) previousPanelFocus.focus();
+  }
 }
 
-async function loadQuotaTimeline() {
-  if (!window.widget.getQuotaTimeline) {
-    quotaTimeline = snapshot.data?.quotaTimeline || null;
-    if (settings.activeTab === "levels") renderLevels();
+function isCurrentLevelCycle(cycle, timeline, now = Date.now()) {
+  if (typeof cycle?.current === "boolean") return cycle.current;
+  return timeline?.kind === "balance" && cycle?.startAt <= now && cycle?.endAt > now;
+}
+
+async function loadQuotaTimeline({ deferChart = false } = {}) {
+  const pool = activeLevelPool();
+  const request = ++quotaTimelineRequest;
+  if (!window.widget.getQuotaTimeline || (currentProvider() && !pool)) {
+    if (visibleTab() === "levels") renderLevels();
     return;
   }
-  const request = ++quotaTimelineRequest;
   try {
     const next = await window.widget.getQuotaTimeline({
-      pool: settings.quotaLevelPool,
+      pool,
       cycleKey: selectedCycleKey,
       range: settings.balanceRange || "day",
       now: Date.now(),
@@ -2548,8 +3104,13 @@ async function loadQuotaTimeline() {
     });
     if (request !== quotaTimelineRequest) return;
     quotaTimeline = next;
-    selectedCycleKey = next?.cycle?.key || selectedCycleKey;
-    if (settings.activeTab === "levels") renderLevels();
+    // Only an explicit historical selection is pinned across refreshes.
+    if (selectedCycleKey) selectedCycleKey = isCurrentLevelCycle(next?.cycle, next) ? null : next?.cycle?.key || null;
+    if (visibleTab() === "levels") {
+      renderLevelControls();
+      if (deferChart) scheduleLevelChart(request);
+      else renderLevelChart();
+    }
   } catch (error) {
     if (request !== quotaTimelineRequest) return;
     showToast("额度水位读取失败，可刷新重试", true);
@@ -2560,20 +3121,20 @@ async function loadQuotaTimeline() {
 async function loadEventPage(offset = 0) {
   if (!window.widget.queryUsageEvents) {
     eventPage = eventPage || { total: 0, offset: 0, limit: 40, events: [] };
-    if (settings.activeTab === "events") renderEvents();
+    if (visibleTab() === "events") renderEvents();
     return;
   }
   const request = ++eventPageRequest;
   try {
     const next = await window.widget.queryUsageEvents({
-      source: settings.eventSource || "all",
+      source: providerScope() || settings.eventSource || "all",
       query: eventQueryDraft,
       offset,
       limit: 40,
     });
     if (request !== eventPageRequest) return;
     eventPage = next;
-    if (settings.activeTab === "events") renderEvents();
+    if (visibleTab() === "events") renderEvents();
   } catch (error) {
     if (request !== eventPageRequest) return;
     showToast("请求明细读取失败，可刷新重试", true);
@@ -2583,19 +3144,19 @@ async function loadEventPage(offset = 0) {
 
 async function loadPricingCatalog() {
   if (!window.widget.getPricingCatalog) {
-    if (settings.activeTab === "pricing") renderPricing();
+    if (visibleTab() === "pricing") renderPricing();
     return;
   }
   const request = ++pricingCatalogRequest;
   try {
     const next = await window.widget.getPricingCatalog({
       snapshotId: selectedPricingId,
-      source: settings.pricingSource || "all",
+      source: providerScope() || settings.pricingSource || "all",
     });
     if (request !== pricingCatalogRequest) return;
     pricingCatalog = next;
     selectedPricingId = next?.selectedId ?? selectedPricingId;
-    if (settings.activeTab === "pricing") renderPricing();
+    if (visibleTab() === "pricing") renderPricing();
   } catch (error) {
     if (request !== pricingCatalogRequest) return;
     showToast("价目表读取失败，可刷新重试", true);
@@ -2622,7 +3183,7 @@ async function exportEvents(kind) {
   buttons.forEach((button) => { button.disabled = true; });
   $("eventExport" + (kind === "csv" ? "Csv" : "Json")).classList.add("busy");
   // Capture the filter before opening the native save dialog.
-  const filter = { kind, source: settings.eventSource || "all", query: eventQueryDraft };
+  const filter = { kind, source: providerScope() || settings.eventSource || "all", query: eventQueryDraft };
   try {
     const result = await window.widget.exportUsageEvents(filter);
     if (result?.canceled) showToast("已取消导出");
@@ -2642,19 +3203,41 @@ function handleLevelPointerMove(event) {
     return;
   }
   const index = Number(hit.dataset.levelIndex);
-  const point = quotaTimeline?.series?.[index];
+  const timeline = currentLevelTimeline();
+  const point = timeline?.series?.[index];
   if (!point) return;
+  const levelSvg = $("levelChart")?.querySelector(".level-chart");
+  if (levelSvg) {
+    levelSvg.querySelectorAll(".level-dot.is-hovered").forEach((dot) => {
+      if (Number(dot.dataset.levelIndex) !== index) {
+        dot.classList.remove("is-hovered");
+        dot.setAttribute("r", "2.4");
+      }
+    });
+    const activeDot = levelSvg.querySelector(`.level-dot[data-level-index="${index}"]`);
+    const crosshair = levelSvg.querySelector(".level-crosshair");
+    if (activeDot) {
+      activeDot.classList.add("is-hovered");
+      activeDot.setAttribute("r", "4.4");
+      const cx = activeDot.getAttribute("cx");
+      if (crosshair && cx) {
+        crosshair.setAttribute("x1", cx);
+        crosshair.setAttribute("x2", cx);
+        crosshair.classList.add("visible");
+      }
+    }
+  }
   $("chartTooltipLabel").textContent = formatDateTime(point.at);
   $("chartTooltipTotal").textContent = `剩余 ${formatCursorPct(point.remainingPercent)}`;
   $("chartTooltipRows").innerHTML = `<div>已用 ${formatCursorPct(point.usedPercent)}</div>`;
-  if (quotaTimeline?.kind === "balance") {
-    $("chartTooltipTotal").textContent = `余额 ${formatBalance(point.balance, quotaTimeline.currency)}`;
-    $("chartTooltipRows").innerHTML = `<div>充值余额 ${formatBalance(point.toppedUp, quotaTimeline.currency)}</div><div>赠送余额 ${formatBalance(point.granted, quotaTimeline.currency)}</div>`;
+  if (timeline.kind === "balance") {
+    $("chartTooltipTotal").textContent = `余额 ${formatBalance(point.balance, timeline.currency)}`;
+    $("chartTooltipRows").innerHTML = `<div>充值余额 ${formatBalance(point.toppedUp, timeline.currency)}</div><div>赠送余额 ${formatBalance(point.granted, timeline.currency)}</div>`;
     if (point.origin === "platform-ledger-daily") $("chartTooltipRows").innerHTML += "<div>官方日账单回算</div>";
   }
-  const uniform = window.UsageCharts.uniformRemaining(quotaTimeline?.cycle, point.at);
+  const uniform = window.UsageCharts.uniformRemaining(timeline.cycle, point.at);
   if (uniform != null) $("chartTooltipRows").innerHTML += `<div>匀速参考剩余 ${formatCursorPct(uniform)}</div><div>实际水位${point.remainingPercent >= uniform ? "高于" : "低于"}参考 ${Math.abs(point.remainingPercent - uniform).toFixed(2)} 个百分点</div>`;
-  $("chartTooltipMeta").textContent = quotaTimeline?.cycle?.label || "";
+  $("chartTooltipMeta").textContent = timeline.cycle?.label || "";
   const firstShow = !chartTooltipVisible;
   chartTooltipVisible = true;
   $("chartTooltip").classList.add("visible");
@@ -2662,24 +3245,91 @@ function handleLevelPointerMove(event) {
   moveChartTooltip(event.clientX, event.clientY, firstShow);
 }
 
-document.querySelectorAll(".tab").forEach((button) => {
+function showLevelModelTooltip(event) {
+  const segment = event.target.closest("[data-level-model]");
+  if (!segment) return;
+  $("chartTooltipLabel").textContent = segment.dataset.levelModel;
+  $("chartTooltipTotal").textContent = segment.dataset.amount;
+  $("chartTooltipRows").textContent = "";
+  $("chartTooltipMeta").textContent = segment.dataset.detail;
+  const tooltip = $("chartTooltip");
+  tooltip.classList.remove("wide", "models");
+  tooltip.classList.add("visible");
+  tooltip.setAttribute("aria-hidden", "false");
+  const firstShow = !chartTooltipVisible;
+  chartTooltipVisible = true;
+  if (event.type === "focusin") {
+    const rect = segment.getBoundingClientRect();
+    moveChartTooltip(rect.left + rect.width / 2, rect.bottom, true);
+  } else {
+    moveChartTooltip(event.clientX, event.clientY, firstShow);
+  }
+}
+
+tabButtons.forEach((button) => {
   button.addEventListener("click", () => setActiveTab(button.dataset.tab, true));
+});
+$("dashboardLayoutSwitch").addEventListener("click", (event) => {
+  const layout = event.target.closest("[data-dashboard-layout]")?.dataset.dashboardLayout;
+  if (!layout || !windowState.fullscreen || layout === settings.fullscreenLayout) return;
+  settings.fullscreenLayout = layout;
+  window.widget.saveSettings({ fullscreenLayout: layout });
+  renderNavigation();
+  renderActiveView(snapshot.data);
+});
+$("providerNav").innerHTML = ["all", ...OVERVIEW_SOURCES].map((source) => {
+  const icon = providerLogo(source);
+  const label = source === "all" ? "全部供应商" : OVERVIEW_SHORT_NAMES[source];
+  return `<button type="button" data-provider-source="${source}" data-provider="${source}">${icon}<span class="provider-nav-label">${label}</span>${source === "all" ? "" : '<i class="provider-status-dot" aria-hidden="true"></i>'}</button>`;
+}).join("");
+$("providerNav").addEventListener("click", (event) => {
+  const source = event.target.closest("[data-provider-source]")?.dataset.providerSource;
+  if (source) selectFullscreenProvider(source);
 });
 $("trendChart").addEventListener("pointermove", handleChartPointerMove, { passive: true });
 $("trendChart").addEventListener("pointerleave", hideChartTooltip);
 $("levelChart").addEventListener("pointermove", handleLevelPointerMove, { passive: true });
 $("levelChart").addEventListener("pointerleave", hideChartTooltip);
-$("levelPoolSwitch").addEventListener("click", (event) => {
+$("levelModelBar").addEventListener("pointermove", showLevelModelTooltip, { passive: true });
+$("levelModelBar").addEventListener("pointerleave", hideChartTooltip);
+$("levelModelBar").addEventListener("focusin", showLevelModelTooltip);
+$("levelModelBar").addEventListener("focusout", hideChartTooltip);
+function selectLevelPool(poolId, { animatePeriods = false, navigate = false } = {}) {
+  if (!poolId || (!navigate && poolId === activeLevelPool())) return;
+  const source = currentProvider();
+  if (source) {
+    const pool = levelPools().find((item) => item.id === poolId && levelPoolSource(item) === source && item.hasData);
+    if (pool) providerLevelPools[source] = poolId;
+  } else {
+    settings.quotaLevelPool = poolId;
+    const pool = levelPools().find((item) => item.id === poolId);
+    levelProviderPool[levelPoolSource(pool || { id: poolId })] = poolId;
+    window.widget.saveSettings({ quotaLevelPool: poolId });
+  }
+  selectedCycleKey = null;
+  if (navigate) { setActiveTab("levels", true); return; }
+  renderLevelControls({ animatePeriods });
+  loadQuotaTimeline({ deferChart: true });
+}
+$("levelProviderSwitch").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-level-provider]");
+  if (!button || button.disabled) return;
+  const source = button.dataset.levelProvider;
+  const available = (quotaTimeline?.pools || []).filter((pool) => levelPoolSource(pool) === source && pool.hasData);
+  const next = available.find((pool) => pool.id === levelProviderPool[source]) || available[0];
+  if (!next) return;
+  selectLevelPool(next.id, { animatePeriods: true });
+});
+$("levelPeriodSwitch").addEventListener("click", (event) => {
   const button = event.target.closest("[data-level-pool]");
   if (!button || button.disabled) return;
-  settings.quotaLevelPool = button.dataset.levelPool;
-  selectedCycleKey = null;
-  window.widget.saveSettings({ quotaLevelPool: settings.quotaLevelPool });
-  loadQuotaTimeline();
+  selectLevelPool(button.dataset.levelPool);
 });
 $("levelCycleSelect").addEventListener("change", (event) => {
-  selectedCycleKey = event.target.value || null;
-  loadQuotaTimeline();
+  const timeline = currentLevelTimeline();
+  const selected = (timeline?.cycles || []).find((cycle) => cycle.key === event.target.value);
+  selectedCycleKey = isCurrentLevelCycle(selected, timeline) ? null : event.target.value || null;
+  loadQuotaTimeline({ deferChart: true });
 });
 $("balanceRangeSwitch").addEventListener("click", (event) => {
   const button = event.target.closest("[data-balance-range]");
@@ -2687,7 +3337,8 @@ $("balanceRangeSwitch").addEventListener("click", (event) => {
   settings.balanceRange = button.dataset.balanceRange;
   selectedCycleKey = null;
   window.widget.saveSettings({ balanceRange: settings.balanceRange });
-  loadQuotaTimeline();
+  renderLevelControls();
+  loadQuotaTimeline({ deferChart: true });
 });
 $("eventSourceSwitch").addEventListener("click", (event) => {
   const button = event.target.closest("[data-event-source]");
@@ -2859,18 +3510,48 @@ $("compactBtn").addEventListener("click", () => window.widget.saveSettings({ com
 $("smartBtn").addEventListener("click", () => setSmartPanel(!smartPanelOpen));
 $("healthBtn").addEventListener("click", () => setSmartPanel(true));
 $("smartCloseBtn").addEventListener("click", () => setSmartPanel(false));
+$("overviewRoot").addEventListener("change", (event) => {
+  const input = event.target?.closest?.("[data-heat-toggle]");
+  if (!input) return;
+  if (input.dataset.heatToggle === "sort") settings.heatModelSort = input.checked;
+  if (input.dataset.heatToggle === "dollar") settings.heatDollar = input.checked;
+  window.widget?.saveSettings?.({ heatModelSort: Boolean(settings.heatModelSort), heatDollar: Boolean(settings.heatDollar) });
+  if (activityHoveredCell?.dataset?.heatDate) fillActivityTooltip(activityHoveredCell);
+});
+$("overviewRoot").addEventListener("pointermove", (event) => {
+  if (!reducedMotion()) {
+    const hero = event.target?.closest?.(".ov-hero");
+    if (hero?.getBoundingClientRect) {
+      const rect = hero.getBoundingClientRect();
+      if (rect.width && rect.height) {
+        hero.style.setProperty("--mx", `${(event.clientX - rect.left).toFixed(1)}px`);
+        hero.style.setProperty("--my", `${(event.clientY - rect.top).toFixed(1)}px`);
+      }
+    }
+  }
+  handleActivityPointerMove(event);
+}, { passive: true });
+$("overviewRoot").addEventListener("pointerleave", () => { if (activityHoveredCell) hideChartTooltip(); });
 $("overviewRoot").addEventListener("click", (event) => {
+  const tab = event.target.closest("[data-provider-view]")?.dataset.providerView;
+  if (tab) {
+    setActiveTab(tab, true);
+    tabButtons.find((button) => button.dataset.tab === tab)?.focus();
+    return;
+  }
   const currency = event.target.closest("[data-ov-balance]")?.dataset.ovBalance;
   if (currency) {
-    settings.quotaLevelPool = `deepseek-balance-${currency}`;
-    selectedCycleKey = null;
-    window.widget.saveSettings({ quotaLevelPool: settings.quotaLevelPool });
-    setActiveTab("levels", true);
+    selectLevelPool(`deepseek-balance-${currency}`, { navigate: true });
     return;
   }
   const toggle = event.target.closest("[data-ov-toggle]");
-  if (!toggle || document.body.classList.contains("fullscreen") || document.body.classList.contains("compact")) return;
+  if (!toggle || document.body.classList.contains("compact")) return;
   const source = toggle.dataset.ovToggle;
+  if (windowState.fullscreen) {
+    selectFullscreenProvider(source);
+    $("providerNav").querySelector('[aria-current="page"]')?.focus();
+    return;
+  }
   const open = !overviewExpanded.has(source);
   if (open) overviewExpanded.add(source);
   else overviewExpanded.delete(source);
@@ -2986,9 +3667,9 @@ window.widget.onSnapshot((next) => {
   customTrendLoading = false;
   if (next.data?.modelUsage?.key === settings.modelRange) modelUsage = next.data.modelUsage;
   if (next.data?.quotaTimeline && !quotaTimeline) quotaTimeline = next.data.quotaTimeline;
-  if (settings.activeTab === "levels") loadQuotaTimeline();
-  if (settings.activeTab === "events") loadEventPage(eventPage?.offset || 0);
-  if (settings.activeTab === "pricing") loadPricingCatalog();
+  if (visibleTab() === "levels") loadQuotaTimeline();
+  if (visibleTab() === "events") loadEventPage(eventPage?.offset || 0);
+  if (visibleTab() === "pricing") loadPricingCatalog();
   scheduleRender();
 });
 window.widget.onSettings((next) => {
@@ -3038,6 +3719,15 @@ document.addEventListener("visibilitychange", () => {
 new ResizeObserver(() => {
   if (!document.hidden && settings.orbMode && settings.orbDisplayMode === "pool" && reducedMotion()) drawLiquid(0);
 }).observe($("orbPoolGallery"));
+window.addEventListener("resize", () => scheduleGliderSync(true));
+$("orbPoolGallery")?.addEventListener("wheel", (event) => {
+  const gallery = $("orbPoolGallery");
+  if (!gallery || gallery.scrollWidth <= gallery.clientWidth) return;
+  if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+    gallery.scrollLeft += event.deltaY;
+    event.preventDefault();
+  }
+}, { passive: false });
 setInterval(() => {
   if (document.hidden) return;
   renderStatus();
@@ -3055,7 +3745,4 @@ Promise.all([window.widget.getSettings(), window.widget.getSnapshot(), window.wi
   windowState = { ...windowState, ...initialWindowState };
   if ($("eventSearch")) $("eventSearch").value = eventQueryDraft;
   render();
-  if (settings.activeTab === "levels") loadQuotaTimeline();
-  if (settings.activeTab === "events") loadEventPage(0);
-  if (settings.activeTab === "pricing") loadPricingCatalog();
 });
