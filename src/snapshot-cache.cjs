@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { isRetiredGeminiDesktopPool } = require('./quota-timeline.cjs');
 
 const blocked = /^(?:email|access[_-]?token|refresh[_-]?token|api[_-]?key|windsurf_api_key|token|password|secret|authorization|cookie|credentials|prompt|content|body|remainder|raw(?:Response)?|headers|messages)$/i;
 function clean(value) {
@@ -58,7 +59,9 @@ class SnapshotCache {
     try {
       const saved = JSON.parse(fs.readFileSync(this.file, 'utf8'));
       if (saved.version !== 1 || saved.context !== context || !Number.isFinite(saved.data?.fetchedAt)) return null;
-      const data = expireLive(clean(saved.data), now);
+      const data = withoutGeminiDesktop(clean(saved.data));
+      if (!data) return null;
+      expireLive(data, now);
       for (const state of Object.values(data.sourceStatus || {})) state.cached = true;
       data.quotaInsights = require('./quota-insights.cjs').buildQuotaInsights(data, now);
       return data;
@@ -73,5 +76,22 @@ class SnapshotCache {
       fs.renameSync(temp, this.file);
     } finally { try { fs.unlinkSync(temp); } catch {} }
   }
+}
+// Older startup snapshots may still carry the retired quota source.
+function withoutGeminiDesktop(data) {
+  if (data.antigravity?.geminiDesktop) {
+    delete data.antigravity.geminiDesktop;
+    if (!data.antigravity.available) {
+      data.antigravity = null;
+      delete data.sourceStatus?.antigravity;
+      if (Object.values(data.sourceStatus || {}).every(source => !source.ok && !source.cached)) return null;
+    }
+  }
+  if (isRetiredGeminiDesktopPool(data.quotaTimeline?.pool)) data.quotaTimeline = null;
+  else if (data.quotaTimeline?.pools) data.quotaTimeline.pools = data.quotaTimeline.pools.filter(pool => !isRetiredGeminiDesktopPool(pool.id));
+  for (const key of Object.keys(data.quotaLastChangedAt || {})) {
+    if (isRetiredGeminiDesktopPool(key) || isRetiredGeminiDesktopPool(key.split(":")[1])) delete data.quotaLastChangedAt[key];
+  }
+  return data;
 }
 module.exports = { SnapshotCache, accountContext, credentialFile, expireLive, clean };

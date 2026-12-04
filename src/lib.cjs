@@ -18,7 +18,7 @@ const { buildQuotaInsights } = require("./quota-insights.cjs");
 const { estimateQuota } = require("./quota-estimate.cjs");
 const codexAccounting = require("./codex-accounting.cjs");
 const { getVerification } = require("./codex-verification.cjs");
-const { buildQuotaTimeline, livePointsFromSnapshot } = require("./quota-timeline.cjs");
+const { buildQuotaTimeline, isRetiredGeminiDesktopPool, livePointsFromSnapshot } = require("./quota-timeline.cjs");
 const { buildCodexMonthly, monthBounds, WEEK_MS } = require("./renderer/codex-monthly.js");
 const { flattenPricingSnapshot, summarizePricingSnapshot } = require("./pricing-table.cjs");
 const TrendRange = require("./renderer/trend-range.js");
@@ -117,6 +117,9 @@ function loadSettings() {
     // First launch uses defaults.
   }
   const next = { ...DEFAULT_SETTINGS, ...raw };
+  for (const key of ["orbPool", "quotaLevelPool"]) {
+    if (isRetiredGeminiDesktopPool(next[key])) next[key] = DEFAULT_SETTINGS[key];
+  }
   // WIP: 智能贴边、额度提醒有严重 bug，入口已关闭，忽略本地已保存的开启状态。
   next.smartDock = false;
   next.quotaAlerts = false;

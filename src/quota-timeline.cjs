@@ -5,6 +5,8 @@ const CODEX_RESET_TOLERANCE_MS = 60_000;
 // Claude resets are inferred from 15-minute samples.
 const CLAUDE_RESET_TOLERANCE_MS = 20 * 60_000;
 
+const isRetiredGeminiDesktopPool = id => String(id || "").startsWith("antigravity-gemini-desktop-");
+
 const QUOTA_POOLS = [
   { id: "kimi-300", source: "kimi", label: "Kimi Code 5 小时", typicalMs: 5 * HOUR_MS },
   { id: "kimi-10080", source: "kimi", label: "Kimi Code 每周", typicalMs: 7 * DAY_MS },
@@ -330,12 +332,14 @@ function buildQuotaTimeline(samples, {
   now = Date.now(),
   live = [],
 } = {}) {
+  if (isRetiredGeminiDesktopPool(pool)) pool = "cursor-models";
   // Include live data before grouping: an early reset may not be persisted yet.
   // Normalize once and partition once. Keep input order for cycle references;
   // grouping sorts its own filtered array and live points still win ties.
   const byPool = new Map(QUOTA_POOLS.map((item) => [item.id, []]));
   for (const [rows, isLive] of [[samples, false], [live, true]]) {
     for (const raw of rows) {
+      if (isRetiredGeminiDesktopPool(raw?.pool)) continue;
       const point = normalizeSample(raw);
       if (!point || (isLive && point.remainingPercent == null)) continue;
       byPool.get(poolIdOf(point))?.push(point);
@@ -405,6 +409,7 @@ module.exports = {
   buildQuotaTimeline,
   downsample,
   groupCycles,
+  isRetiredGeminiDesktopPool,
   livePointsFromSnapshot,
   poolIdOf,
   remainingOf,

@@ -104,6 +104,26 @@ test('disk snapshot replay retains sample times, excludes credentials/dialogue a
   assert.equal(cache.load('account-a'), null);
 });
 
+test('startup replay removes retired Gemini Desktop quota while keeping Antigravity Hub readings', t => {
+  const cache = new SnapshotCache(path.join(fixture(t), 'snapshot.json'));
+  const retired = 'antigravity-gemini-desktop-300';
+  const hub = 'antigravity-quota-' + 'a'.repeat(24);
+  const windows = [{ id: hub, sampledAt: 900, resetsAt: 4000, percentRemaining: 75 }];
+  const geminiDesktop = { quota: { windows: [{ id: retired, percentRemaining: 50 }] } };
+  const data = { fetchedAt: 1000, sourceStatus: { antigravity: { ok: true } },
+    antigravity: { available: true, quota: { windows }, geminiDesktop },
+    quotaTimeline: { pool: hub, pools: [{ id: hub }, { id: retired }] },
+    quotaLastChangedAt: { [hub]: 900, [retired]: 900, [`antigravity:${retired}`]: 900 } };
+  cache.save(data, 'synthetic');
+  const upgraded = cache.load('synthetic', 2000);
+  assert.deepEqual(upgraded.antigravity.quota.windows, windows);
+  assert.deepEqual(upgraded.quotaTimeline.pools, [{ id: hub }]);
+  assert.ok(!JSON.stringify(upgraded).includes(retired));
+  assert.equal(upgraded.antigravity.geminiDesktop, undefined);
+  cache.save({ ...data, antigravity: { geminiDesktop } }, 'synthetic');
+  assert.equal(cache.load('synthetic', 2000), null);
+});
+
 test('local-only network collectors replay same-account samples without requests or synthetic history points', async t => {
   const store = history(), now = Date.now();
   store.saveBalanceSample = store.saveQuotaSample = () => assert.fail('Cached samples must not be written as new observations');

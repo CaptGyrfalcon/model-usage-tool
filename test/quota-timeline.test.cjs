@@ -2,6 +2,16 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { buildQuotaTimeline, groupCycles, livePointsFromSnapshot, remainingOf } = require("../src/quota-timeline.cjs");
 
+test("retired Gemini Desktop samples do not appear in any quota timeline", () => {
+  const id = "antigravity-gemini-desktop-300";
+  const sample = { source: "antigravity", pool: `${id}:old-account`, timestamp: 1000,
+    usedPercent: 20, resetsAt: 10_000, windowMinutes: 300 };
+  const timeline = buildQuotaTimeline([sample], { pool: id, now: 2000, live: [sample] });
+  assert.equal(timeline.pool, "cursor-models");
+  assert.deepEqual(timeline.series, []);
+  assert.ok(timeline.pools.every(pool => !pool.hasData));
+});
+
 test("timeline normalizes each historical and live sample once across all pools and cycles", () => {
   let reads = 0;
   const rows = Array.from({ length: 2000 }, (_, i) => ({ source: i % 2 ? "cursor" : "codex",
