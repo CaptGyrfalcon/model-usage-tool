@@ -2,16 +2,71 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
-const { CURSOR_EVENT_KEY_PREFIX, cursorEventKeyFromLegacy } = require("./identity.cjs");
+const { CURSOR_EVENT_KEY_PREFIX, cursorEventKeyFromLegacy, codexOrigins } = require("./identity.cjs");
+const { quotaModelFilter } = require("./antigravity-pricing.cjs");
 
 const APP_DIR = path.join(os.homedir(), "AppData", "Roaming", "cursor-usage-widget");
 const HISTORY_DB_PATH = path.join(APP_DIR, "usage-history.sqlite");
 const LEGACY_HISTORY_PATH = path.join(APP_DIR, "history.json");
 const eventRowOrder = new WeakMap();
+const officialEventCache = new WeakMap();
+const officialPriceByEvent = new WeakMap();
+const apiCostSql = "json_extract(api_price, '$.equivalentCostCents')";
+const quotaConsumptionRange = `source = ? AND timestamp >= ? AND timestamp < ?
+  AND (source != 'codex' OR lower(model) NOT LIKE '%spark%')`;
+const localQuotaUsagePools = new Map([
+  ["devin-1440", "devin"], ["devin-10080", "devin"],
+  ["kimi-300", "kimi"], ["kimi-10080", "kimi"], ["kimi-month-total", "kimi"], ["kimi-month-code", "kimi"],
+  ["zcode-300", "zcode"], ["zcode-10080", "zcode"],
+]);
+const apiPriceEvidence = ["model", "timestamp", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+  "cache_write_1h_tokens", "fast", "service_tier", "pricing_snapshot_id", "billing_kind", "billing_currency",
+  "billing_date", "billing_amount", "billing_basis", "fx_rate", "fx_date", "fx_source"];
+const codexUnificationWhere = `source = 'codex'
+  AND quota_equivalent_cost_cents IS NOT NULL AND (
+    equivalent_cost_cents IS NULL
+    OR ABS(equivalent_cost_cents - quota_equivalent_cost_cents) > 0.000001
+    OR ABS(COALESCE(equivalent_cost_low_cents, -1) - COALESCE(quota_equivalent_cost_low_cents, -1)) > 0.000001
+    OR ABS(COALESCE(equivalent_cost_high_cents, -1) - COALESCE(quota_equivalent_cost_high_cents, -1)) > 0.000001)`;
 
 function finite(value, fallback = 0) {
   const number = Number(value);
   return Number.isFinite(number) ? number : fallback;
+}
+
+function quotaQuietMs(windowMinutes) {
+  const minutes = Number(windowMinutes);
+  const quietMinutes = !Number.isFinite(minutes) || minutes <= 0 ? 30 : minutes <= 360 ? 5 : minutes <= 1440 ? 15 : 30;
+  return quietMinutes * 60_000;
+}
+
+function quotaPoint(sample) {
+  return {
+    timestamp: Number(sample.timestamp),
+    usedPercent: sample.usedPercent ?? sample.used_percent ?? null,
+    windowMinutes: sample.windowMinutes ?? sample.window_minutes ?? null,
+    resetsAt: sample.resetsAt ?? sample.resets_at ?? null,
+    startsAt: sample.startsAt ?? sample.starts_at ?? null,
+    planType: sample.planType || sample.plan_type || null,
+  };
+}
+
+function quotaValueSame(left, right) {
+  return left == null ? right == null : right != null && Number(left) === Number(right);
+}
+
+// Flat readings stay on the chart, but not at every refresh. A percent, window,
+// reset, start, or known plan change is kept immediately.
+function quotaSampleKept(previous, next) {
+  if (!previous) return true;
+  const percentSame = previous.usedPercent == null ? next.usedPercent == null
+    : next.usedPercent != null && Math.abs(Number(previous.usedPercent) - Number(next.usedPercent)) < 0.01;
+  const planChanged = previous.planType && next.planType && previous.planType !== next.planType;
+  const unchanged = percentSame && !planChanged
+    && quotaValueSame(previous.windowMinutes, next.windowMinutes)
+    && quotaValueSame(previous.resetsAt, next.resetsAt)
+    && quotaValueSame(previous.startsAt, next.startsAt);
+  return !(unchanged && next.timestamp >= previous.timestamp && next.timestamp - previous.timestamp < quotaQuietMs(next.windowMinutes));
 }
 
 function upsertCost(column) {
@@ -34,15 +89,20 @@ function eventFilter({ sources, query = "" } = {}) {
   const needle = String(query || "").trim();
   if (needle) {
     const like = `%${needle.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_")}%`;
-    clauses.push("(model LIKE ? ESCAPE '\\' OR IFNULL(effort, '') LIKE ? ESCAPE '\\')");
+    const origins = Object.keys(codexOrigins).filter(key => codexOrigins[key].toLowerCase().includes(needle.toLowerCase()));
+    const subqueries = origins.map(() => "(source='codex' AND event_key GLOB ?)");
+    clauses.push(["(model LIKE ? ESCAPE '\\' OR IFNULL(effort, '') LIKE ? ESCAPE '\\'", ...subqueries].join(" OR ") + ")");
     params.push(like, like);
+    for (const key of origins) params.push("codex:extra:" + key + ":*");
   }
   const where = clauses.join(" AND ");
   return { where, params };
 }
 
 function eventFromRow(row) {
+  const kind = row.source === "codex" && row.event_key?.startsWith("codex:extra:") && row.event_key.split(":")[2];
   return {
+    ...(kind && Object.hasOwn(codexOrigins, kind) ? { usageOrigin: codexOrigins[kind] } : {}),
     source: row.source,
     eventKey: row.event_key,
     accountKey: row.account_key || null,
@@ -76,6 +136,14 @@ function eventFromRow(row) {
     pricingStatus: row.pricing_status,
     count: row.request_count,
   };
+}
+
+function publicApiEvent(event, serialized) {
+  const { quotaEquivalentCostCents, quotaEquivalentCostLowCents, quotaEquivalentCostHighCents,
+    equivalentCostLowCents, equivalentCostHighCents, ...row } = event;
+  const price = serialized ? JSON.parse(serialized) : {};
+  return { ...row, costCents: null, equivalentCostCents: null, inputCostCents: null, outputCostCents: null,
+    cacheCostCents: null, cacheReadCostCents: null, cacheWriteCostCents: null, pricingStatus: "unavailable", ...price };
 }
 
 class UsageHistory {
@@ -145,6 +213,7 @@ class UsageHistory {
       );
       CREATE INDEX IF NOT EXISTS idx_codex_observations_time ON codex_quota_observations(timestamp);
       CREATE INDEX IF NOT EXISTS idx_codex_observations_session_time ON codex_quota_observations(session_id, timestamp);
+      CREATE INDEX IF NOT EXISTS idx_codex_observations_pool_time ON codex_quota_observations(pool, quality, timestamp);
       CREATE TABLE IF NOT EXISTS app_cache (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -261,6 +330,16 @@ class UsageHistory {
         billing_kind = COALESCE(usage_events.billing_kind, excluded.billing_kind),
         billing_basis = COALESCE(usage_events.billing_basis, excluded.billing_basis),
         account_key = COALESCE(usage_events.account_key, excluded.account_key)
+      -- A later token_count can repeat the same cumulative key with a
+      -- different last_token_usage. Match collapseCumulativeEvents across
+      -- refresh boundaries, while accepting tier evidence for the same usage.
+      WHERE excluded.source <> 'codex' OR excluded.event_key NOT GLOB 'codex:v2:*'
+        OR excluded.timestamp <= usage_events.timestamp
+        OR (excluded.input_tokens = usage_events.input_tokens
+          AND excluded.output_tokens = usage_events.output_tokens
+          AND excluded.cache_read_tokens = usage_events.cache_read_tokens
+          AND excluded.cache_write_tokens = usage_events.cache_write_tokens
+          AND excluded.reasoning_tokens = usage_events.reasoning_tokens)
     `);
     this.insertQuota = this.db.prepare(`
       INSERT INTO quota_samples (source, pool, bucket, timestamp, used_percent, window_minutes, resets_at, starts_at, plan_type)
@@ -274,6 +353,18 @@ class UsageHistory {
           THEN COALESCE(excluded.starts_at, quota_samples.starts_at) ELSE excluded.starts_at END,
         resets_at = excluded.resets_at
     `);
+    this.latestQuotaSample = this.db.prepare(`SELECT timestamp, used_percent, window_minutes, resets_at, starts_at, plan_type
+      FROM quota_samples WHERE source = ? AND pool = ? ORDER BY bucket DESC LIMIT 1`);
+    this.codexObservationByKey = this.db.prepare("SELECT sample_key FROM codex_quota_observations WHERE sample_key = ?");
+    this.latestValidCodexObservation = this.db.prepare(`SELECT timestamp, used_percent, window_minutes, resets_at, plan_type
+      FROM codex_quota_observations WHERE pool = ? AND quality = 'valid'
+      ORDER BY timestamp DESC, sample_key DESC LIMIT 1`);
+    this.insertCodexObservation = this.db.prepare(`INSERT INTO codex_quota_observations (
+      sample_key, pool, timestamp, used_percent, window_minutes, resets_at, plan_type,
+      origin, origin_path, session_id, record_index, record_fingerprint, quality
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    this.touchCodexObservation = this.db.prepare(`UPDATE codex_quota_observations
+      SET origin_path = ?, quality = ? WHERE sample_key = ?`);
     this.cursorEventProgress = this.db.prepare(`
       SELECT input_tokens + output_tokens + cache_read_tokens + cache_write_tokens AS total_tokens,
              COALESCE(cost_cents, equivalent_cost_cents, 0) AS total_cost,
@@ -281,10 +372,45 @@ class UsageHistory {
       FROM usage_events WHERE source = 'cursor' AND event_key = ?
     `);
     this.deleteCursorEvent = this.db.prepare("DELETE FROM usage_events WHERE source = 'cursor' AND event_key = ?");
+    // These small indexes contain only work still pending, including legacy
+    // rows. SQLite maintains them for writes from every connection.
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS widget_pending_price_v1 ON usage_events(timestamp)
+        WHERE pricing_status = 'unavailable'
+          OR (equivalent_cost_cents IS NULL AND pricing_status IS NULL)
+          OR (source = 'codex' AND quota_equivalent_cost_cents IS NULL);
+      CREATE INDEX IF NOT EXISTS widget_pending_cache_v1 ON usage_events(timestamp)
+        WHERE cache_cost_cents IS NOT NULL
+          AND (cache_read_cost_cents IS NULL OR cache_write_cost_cents IS NULL)
+          AND pricing_snapshot_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS widget_pending_codex_model_v1 ON usage_events(model)
+        WHERE source = 'codex' AND equivalent_cost_cents IS NULL
+          AND (pricing_status IS NULL OR pricing_status = 'unavailable');
+      CREATE INDEX IF NOT EXISTS widget_pending_codex_equivalent_v1 ON usage_events(source)
+        WHERE ${codexUnificationWhere};
+    `);
     this.unifyCodexDollarEquivalent();
     this.normalizeUnknownTierCosts();
     this.migrateLegacyHistory();
     this.readCache = new (require("./history-read-cache.cjs").HistoryReadCache)(this.db);
+    this.eventPartitions = new (require('./event-partition-cache.cjs').EventPartitionCache)(this.db);
+    this.repriceEmptyApiPrices();
+  }
+
+  repriceEmptyApiPrices() {
+    const markerKey = "api-price-reprice-v4"; // Retry missing prices after adding Gemini Helium.
+    if (this.loadCache(markerKey)) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.loadCache(markerKey)) {
+        this.db.exec("UPDATE usage_events SET api_price = NULL WHERE api_price = '{}'");
+        this.saveCache(markerKey, { at: Date.now() });
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   normalizeUnknownTierCosts() {
@@ -332,11 +458,21 @@ class UsageHistory {
       quota_equivalent_cost_low_cents: "REAL",
       quota_equivalent_cost_high_cents: "REAL",
       cache_write_1h_tokens: "INTEGER",
+      api_price: "TEXT",
     };
     for (const [name, type] of Object.entries(columns)) {
       if (!existing.has(name)) this.db.exec(`ALTER TABLE usage_events ADD COLUMN ${name} ${type}`);
     }
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS widget_pending_api_price ON usage_events(source) WHERE api_price IS NULL;
+      CREATE TRIGGER IF NOT EXISTS widget_api_price_evidence_changed
+      AFTER UPDATE OF ${apiPriceEvidence.join(", ")}, pricing_status, equivalent_cost_cents ON usage_events
+      WHEN old.api_price IS NOT NULL AND (${apiPriceEvidence.map((field) => `old.${field} IS NOT new.${field}`).join(" OR ")}
+        OR (new.source = 'cursor' AND (old.pricing_status = 'api-total-unallocated' OR new.pricing_status = 'api-total-unallocated')
+          AND (old.pricing_status IS NOT new.pricing_status OR old.equivalent_cost_cents IS NOT new.equivalent_cost_cents)))
+      BEGIN
+        UPDATE usage_events SET api_price = NULL WHERE source = new.source AND event_key = new.event_key;
+      END;
       UPDATE usage_events SET pool = CASE
         WHEN source = 'codex' THEN 'codex'
         WHEN source = 'claude' THEN 'claude'
@@ -348,6 +484,50 @@ class UsageHistory {
       END
       WHERE pool IS NULL
     `);
+  }
+
+  prepareApiPrices({ retryUnknown = false } = {}) {
+    const pending = this.db.prepare("SELECT rowid, * FROM usage_events WHERE api_price IS NULL LIMIT 512");
+    if (retryUnknown) this.db.exec("UPDATE usage_events SET api_price = NULL WHERE api_price = '{}'");
+    if (!pending.get()) return;
+    const { officialApiPrice, builtInSnapshot } = require("./pricing.cjs");
+    const fallback = builtInSnapshot();
+    const latest = this.latestPricingSnapshot();
+    const snapshots = new Map();
+    const update = this.db.prepare("UPDATE usage_events SET api_price = ? WHERE rowid = ? AND api_price IS NULL");
+    for (;;) {
+      this.db.exec("BEGIN IMMEDIATE");
+      let batch;
+      try {
+        batch = pending.all();
+        for (const row of batch) {
+          const id = row.pricing_snapshot_id;
+          if (!snapshots.has(id)) snapshots.set(id, this.pricingSnapshot(id) || latest);
+          const event = { ...eventFromRow(row), serviceTier: row.service_tier, cacheWrite1h: row.cache_write_1h_tokens };
+          const locked = snapshots.get(id);
+          const price = officialApiPrice(event, locked, fallback)
+            || (latest && latest !== locked ? officialApiPrice(event, latest, fallback) : null);
+          update.run(JSON.stringify(price || {}), row.rowid);
+        }
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+      if (batch.length < 512) break;
+    }
+  }
+
+  getApiEvents(options) {
+    this.prepareApiPrices();
+    return this.getEvents({ ...options, copy: false }).map((event) => {
+      let publicEvent = officialEventCache.get(event);
+      if (!publicEvent) {
+        publicEvent = Object.freeze(publicApiEvent(event, officialPriceByEvent.get(event)));
+        officialEventCache.set(event, publicEvent);
+      }
+      return publicEvent;
+    });
   }
 
   migrateCursorSnapshotEvents({ force = false } = {}) {
@@ -558,10 +738,12 @@ class UsageHistory {
     return count;
   }
 
-  applyCodexAccounting(snapshot, { version = require("./codex-accounting.cjs").VERSION, model = null } = {}) {
+  applyCodexAccounting(snapshot, { version = require("./codex-accounting.cjs").VERSION, model = null, backupPath: requestedBackupPath = null } = {}) {
     if (this.loadCache(version)) return { updated: 0, alreadyApplied: true };
     const { priceEvent, modelKey } = require("./pricing.cjs");
-    const backupPath = this.dbPath === ":memory:" ? null : `${this.dbPath}.before-${version}-${Date.now()}.sqlite`;
+    const { modelForEvent } = require("./codex-accounting.cjs");
+    const targets = model == null ? null : new Set(Array.isArray(model) ? model : [model]);
+    const backupPath = this.dbPath === ":memory:" ? null : requestedBackupPath || `${this.dbPath}.before-${version}-${Date.now()}.sqlite`;
     if (backupPath) this.db.exec(`VACUUM INTO '${backupPath.replaceAll("'", "''")}'`);
     const columns = ["input_cost_cents", "cache_read_cost_cents", "cache_write_cost_cents", "cache_cost_cents", "output_cost_cents",
       "equivalent_cost_cents", "equivalent_cost_low_cents", "equivalent_cost_high_cents", "quota_equivalent_cost_cents",
@@ -569,19 +751,113 @@ class UsageHistory {
     const keys = ["inputCostCents","cacheReadCostCents","cacheWriteCostCents","cacheCostCents","outputCostCents",
       "equivalentCostCents","equivalentCostLowCents","equivalentCostHighCents","quotaEquivalentCostCents",
       "quotaEquivalentCostLowCents","quotaEquivalentCostHighCents","pricingStatus"];
-    const update = this.db.prepare(`UPDATE usage_events SET ${columns.map(c=>`${c}=?`).join(",")} WHERE source='codex' AND event_key=?`);
+    const update = this.db.prepare(`UPDATE usage_events SET model=?, ${columns.map(c=>`${c}=?`).join(",")} WHERE source='codex' AND event_key=?`);
+    this.db.exec("BEGIN IMMEDIATE");
+    let updated = 0;
+    let reclassified = 0;
+    try {
+      if (this.loadCache(version)) {
+        this.db.exec("COMMIT");
+        return { updated: 0, alreadyApplied: true };
+      }
+      for (const event of this.getEvents({sources:"codex", end: Number.MAX_SAFE_INTEGER})) {
+        const corrected = modelForEvent(event.model, event.timestamp);
+        if (targets && !targets.has(modelKey(corrected))) continue;
+        const p = priceEvent(event,snapshot);
+        update.run(corrected, ...keys.map(k=>p[k] ?? null),event.eventKey);
+        updated += 1;
+        if (corrected !== event.model) reclassified += 1;
+      }
+      this.saveCache(version,{at:Date.now(),backupPath,model,updated,reclassified});this.db.exec("COMMIT");
+    } catch(e) {this.db.exec("ROLLBACK");throw e;}
+    return { updated, reclassified, backupPath };
+  }
+
+  backfillUnpricedCodexModel(snapshot, model) {
+    const { priceEvent, modelKey } = require("./pricing.cjs");
+    const target = String(model || "").toLowerCase();
+    if (!target) return 0;
+    const read = () => this.db.prepare(`SELECT * FROM usage_events INDEXED BY widget_pending_codex_model_v1
+      WHERE source = 'codex' AND equivalent_cost_cents IS NULL
+        AND (pricing_status IS NULL OR pricing_status = 'unavailable')
+        AND (lower(model) = ? OR lower(model) LIKE ? OR lower(model) = ? OR lower(model) LIKE ?)`)
+      .all(target, `${target}-%`, `cursor-${target}`, `cursor-${target}-%`)
+      .filter((row) => modelKey(row.model) === target);
+    const rows = this.readCache ? this.readCache.get('events', `unpriced-model:${target}`, ['codex'], read) : read();
+    if (!rows.length) return 0;
+    const columns = ["input_cost_cents", "cache_read_cost_cents", "cache_write_cost_cents", "cache_cost_cents", "output_cost_cents",
+      "equivalent_cost_cents", "equivalent_cost_low_cents", "equivalent_cost_high_cents", "quota_equivalent_cost_cents",
+      "quota_equivalent_cost_low_cents", "quota_equivalent_cost_high_cents", "pricing_status"];
+    const keys = ["inputCostCents", "cacheReadCostCents", "cacheWriteCostCents", "cacheCostCents", "outputCostCents",
+      "equivalentCostCents", "equivalentCostLowCents", "equivalentCostHighCents", "quotaEquivalentCostCents",
+      "quotaEquivalentCostLowCents", "quotaEquivalentCostHighCents", "pricingStatus"];
+    const update = this.db.prepare(`UPDATE usage_events SET ${columns.map((column) => `${column} = ?`).join(", ")}
+      WHERE source = 'codex' AND event_key = ? AND equivalent_cost_cents IS NULL
+        AND (pricing_status IS NULL OR pricing_status = 'unavailable')`);
     this.db.exec("BEGIN IMMEDIATE");
     let updated = 0;
     try {
-      for (const event of this.getEvents({sources:"codex", end: Number.MAX_SAFE_INTEGER})) {
-        if (model && modelKey(event.model) !== model) continue;
-        const p = priceEvent(event,snapshot);
-        update.run(...keys.map(k=>p[k] ?? null),event.eventKey);
-        updated += 1;
+      for (const row of rows) {
+        const event = { ...eventFromRow(row), cacheWrite1h: row.cache_write_1h_tokens };
+        const priced = priceEvent(event, snapshot);
+        if (priced.equivalentCostCents == null) continue;
+        priced.pricingStatus = `first-import-${priced.pricingStatus}`;
+        updated += Number(update.run(...keys.map((key) => priced[key] ?? null), row.event_key).changes);
       }
-      this.saveCache(version,{at:Date.now(),backupPath,model,updated});this.db.exec("COMMIT");
-    } catch(e) {this.db.exec("ROLLBACK");throw e;}
-    return { updated, backupPath };
+      this.db.exec("COMMIT");
+    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    return updated;
+  }
+
+  applyAntigravityGeminiAccounting(snapshot, { backupPath: requestedBackupPath = null } = {}) {
+    const { GEMINI_HISTORY_VERSION: version, GEMINI_ALIASES, normalizeGeminiEvent } = require('./antigravity-pricing.cjs');
+    if (this.loadCache(version)) return { alreadyApplied: true, updated: 0 };
+    const { priceEvent } = require('./pricing.cjs');
+    const aliases = Object.keys(GEMINI_ALIASES);
+    const select = this.db.prepare(`SELECT * FROM usage_events WHERE source='antigravity' AND lower(model) LIKE 'gemini-%'
+      AND (fast IS NOT 0 OR service_tier IS NOT 'standard' OR tier_source IS NOT 'user-confirmed'
+        OR lower(model) IN (${aliases.map(() => '?').join(',')}))`);
+    const backupPath = this.dbPath !== ':memory:' && select.get(...aliases)
+      ? requestedBackupPath || `${this.dbPath}.before-${version}-${Date.now()}.sqlite` : null;
+    if (backupPath) this.db.exec(`VACUUM INTO '${backupPath.replaceAll("'", "''")}'`);
+    const correct = this.db.prepare(`UPDATE usage_events SET model=?, fast=0, service_tier=?, tier_source=?, pricing_status=?
+      WHERE source='antigravity' AND event_key=?`);
+    const setPrice = this.db.prepare(`UPDATE usage_events SET input_cost_cents=?, cache_read_cost_cents=?,
+      cache_write_cost_cents=?, cache_cost_cents=?, output_cost_cents=?, equivalent_cost_cents=?,
+      equivalent_cost_low_cents=?, equivalent_cost_high_cents=?, pricing_snapshot_id=?
+      WHERE source='antigravity' AND event_key=?`);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (this.loadCache(version)) {
+        this.db.exec('COMMIT');
+        return { alreadyApplied: true, updated: 0 };
+      }
+      let updated = 0;
+      let reclassified = 0;
+      let backfilled = 0;
+      for (const old of this.readEvents({ rows: select.all(...aliases) })) {
+        const event = normalizeGeminiEvent(old);
+        const renamed = event.model !== old.model;
+        const needsPrice = renamed || old.equivalentCostCents == null;
+        const priced = needsPrice ? priceEvent(event, snapshot) : null;
+        if (renamed && priced.equivalentCostCents == null) throw new Error('Antigravity 模型归类缺少标准原价');
+        let status = old.pricingStatus?.replace(/-tier-unknown$/, '') ?? null;
+        if (priced?.equivalentCostCents != null) {
+          status = old.equivalentCostCents == null ? `first-import-${priced.pricingStatus}` : priced.pricingStatus;
+          setPrice.run(priced.inputCostCents, priced.cacheReadCostCents, priced.cacheWriteCostCents,
+            priced.cacheCostCents, priced.outputCostCents, priced.equivalentCostCents, priced.equivalentCostLowCents,
+            priced.equivalentCostHighCents, priced.pricingSnapshotId, event.eventKey);
+          if (old.equivalentCostCents == null) backfilled += 1;
+        }
+        correct.run(event.model, event.serviceTier, event.tierSource, status, event.eventKey);
+        updated += 1;
+        if (renamed) reclassified += 1;
+      }
+      const result = { updated, reclassified, backfilled, backupPath };
+      this.saveCache(version, { at: Date.now(), ...result });
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   applyCursorTierEvidence(accountKey, corrections) {
@@ -630,7 +906,8 @@ class UsageHistory {
       const upper = Math.min(Math.trunc(end), bounds.last + 1);
       if (!(upper > lower)) continue;
       const rows = this.readCache.range('events', `rows:${source}`, [source], lower, upper,
-        (from, to) => this.readEvents({ sources: source, start: from, end: to }));
+        (from, to) => this.eventPartitions.range(source, from, to,
+          (start, end) => this.readEvents({ sources: source, start, end })));
       if (list.length === 1) selected = rows;
       else for (const row of rows) selected.push(row);
     }
@@ -645,6 +922,80 @@ class UsageHistory {
     }
     // Internal statistics read frozen rows; public callers receive detached rows.
     return copy ? selected.map(event => ({ ...event, ...(event.billingBasis ? { billingBasis: structuredClone(event.billingBasis) } : {}) })) : selected;
+  }
+
+  // Long model ranges need neither billing metadata nor a second in-memory
+  // copy of every historical event. Project one UTC day in stable event order.
+  apiModelDays(start, end, summarize) {
+    const query = this.db.prepare(`
+      SELECT source, event_key, timestamp, model, effort, fast, request_count,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, api_price
+      FROM usage_events WHERE timestamp >= ? AND timestamp < ? ORDER BY timestamp, rowid`);
+    return this.eventPartitions.summarize('api-models', start, end, (from, to) => {
+      const rows = [];
+      for (const row of query.iterate(from, to)) {
+        rows.push(publicApiEvent({
+          source: row.source, eventKey: row.event_key, timestamp: row.timestamp, model: row.model,
+          effort: row.effort, fast: row.fast === 1, fastKnown: row.fast != null, count: row.request_count,
+          input: row.input_tokens, output: row.output_tokens, cacheRead: row.cache_read_tokens,
+          cacheWrite: row.cache_write_tokens, reasoning: row.reasoning_tokens,
+        }, row.api_price));
+      }
+      return summarize(rows);
+    });
+  }
+
+  // Group the contribution graph by local day. Local dates match the UI's
+  // natural days; request_count is already zero for Codex review turns.
+  dailyModelUsage(start, end, { api = false } = {}) {
+    if (api) this.prepareApiPrices();
+    const cost = api ? apiCostSql : "equivalent_cost_cents";
+    const lower = Math.trunc(Number(start));
+    // Advancing the wall clock alone cannot change a historical aggregate.
+    const latest = this.db.prepare('SELECT MAX(timestamp) AS t FROM usage_events').get().t;
+    const upper = Math.min(Math.trunc(Number(end)), latest == null ? 0 : Number(latest) + 1);
+    const read = (from, to) => {
+      if (!(to > from)) return [];
+      return this.db.prepare(`
+        SELECT date(timestamp / 1000, 'unixepoch', 'localtime') AS day,
+               source,
+               model,
+               SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS total,
+               SUM(request_count) AS count,
+               SUM(${cost}) AS cost_cents,
+               SUM(CASE WHEN ${cost} IS NULL THEN request_count ELSE 0 END) AS unpriced
+               ${api ? "" : `, SUM(CASE WHEN source = 'codex' AND lower(model) NOT LIKE '%spark%' THEN quota_equivalent_cost_cents END) AS quota_cents,
+               SUM(CASE WHEN source = 'codex' AND lower(model) NOT LIKE '%spark%' AND quota_equivalent_cost_cents IS NULL THEN request_count ELSE 0 END) AS quota_unpriced`}
+        FROM usage_events
+        WHERE timestamp >= ? AND timestamp < ?
+        GROUP BY day, source, model
+        ORDER BY day, source, model
+      `).all(from, to).map((row) => ({
+        day: row.day,
+        source: row.source,
+        model: row.model,
+        total: Number(row.total) || 0,
+        count: Number(row.count) || 0,
+        costCents: row.cost_cents == null ? null : Number(row.cost_cents),
+        unpriced: Number(row.unpriced) || 0,
+        ...(api ? {} : { quotaCents: row.quota_cents == null ? null : Number(row.quota_cents), quotaUnpriced: Number(row.quota_unpriced) || 0 }),
+      }));
+    };
+    if (!this.readCache || this.db.isTransaction !== false) return read(lower, upper);
+    return this.readCache.get("events", `daily-models:${api}:${lower}:${upper}`, null,
+      () => this.eventPartitions.summarize(`calendar:${api}`, lower, upper, read, { local: true }).flat());
+  }
+
+  dailyTokenTotals(start, end, options) {
+    const days = new Map();
+    for (const row of this.dailyModelUsage(start, end, options)) {
+      const day = days.get(row.day) || { day: row.day, total: 0, count: 0, models: [] };
+      day.total += row.total;
+      day.count += row.count;
+      day.models.push(row);
+      days.set(row.day, day);
+    }
+    return [...days.values()];
   }
 
   readEvents({ sources, start = 0, end = Date.now() + 60_000, rows: suppliedRows } = {}) {
@@ -689,11 +1040,18 @@ class UsageHistory {
       count: row.request_count,
       };
       eventRowOrder.set(event, row._cache_rowid || 0);
+      if (row.api_price != null) officialPriceByEvent.set(event, row.api_price);
       return event;
     });
   }
 
   getUnpricedEvents(limit = 20_000) {
+    const read = () => this.readUnpricedEvents(limit);
+    const rows = this.readCache ? this.readCache.get('events', `unpriced:${limit}`, null, read) : read();
+    return rows.map(row => ({ ...row }));
+  }
+
+  readUnpricedEvents(limit = 20_000) {
     const rows = this.db.prepare(`
       SELECT * FROM usage_events
       WHERE pricing_status = 'unavailable'
@@ -728,6 +1086,12 @@ class UsageHistory {
   }
 
   getEventsNeedingCacheBreakdown(limit = 20_000) {
+    const read = () => this.readEventsNeedingCacheBreakdown(limit);
+    const rows = this.readCache ? this.readCache.get('events', `cache-breakdown:${limit}`, null, read) : read();
+    return rows.map(row => ({ ...row }));
+  }
+
+  readEventsNeedingCacheBreakdown(limit = 20_000) {
     const rows = this.db.prepare(`
       SELECT * FROM usage_events
       WHERE cache_cost_cents IS NOT NULL
@@ -761,6 +1125,8 @@ class UsageHistory {
   }
 
   unifyCodexDollarEquivalent() {
+    const cacheable = this.readCache && this.db.isTransaction === false;
+    if (cacheable && this.codexUnifiedRevision === this.readCache.revision('events')) return 0;
     const result = this.db.prepare(`
       UPDATE usage_events SET
         input_cost_cents = CASE
@@ -790,15 +1156,9 @@ class UsageHistory {
           WHEN pricing_status LIKE '%credit-multiplier%' THEN pricing_status
           ELSE COALESCE(pricing_status, 'official-rate') || '-credit-multiplier'
         END
-      WHERE source = 'codex'
-        AND quota_equivalent_cost_cents IS NOT NULL
-        AND (
-          equivalent_cost_cents IS NULL
-          OR ABS(equivalent_cost_cents - quota_equivalent_cost_cents) > 0.000001
-          OR ABS(COALESCE(equivalent_cost_low_cents, -1) - COALESCE(quota_equivalent_cost_low_cents, -1)) > 0.000001
-          OR ABS(COALESCE(equivalent_cost_high_cents, -1) - COALESCE(quota_equivalent_cost_high_cents, -1)) > 0.000001
-        )
+      WHERE ${codexUnificationWhere}
     `).run();
+    if (cacheable) this.codexUnifiedRevision = this.readCache.revision('events');
     return Number(result.changes || 0);
   }
 
@@ -854,37 +1214,109 @@ class UsageHistory {
 
   getQuotaConsumption({ source = "codex", start = 0, end = Date.now() + 1 } = {}) {
     // The month planner needs timestamps and quota costs, not full token/model rows.
-    return this.db.prepare(`SELECT timestamp, quota_equivalent_cost_cents
-      FROM usage_events WHERE source = ? AND timestamp >= ? AND timestamp < ?
-        AND (source != 'codex' OR lower(model) NOT LIKE '%spark%') ORDER BY timestamp ASC
-    `).all(source, start, end).map((row) => ({
+    const upper = Math.min(end, (this.latestTimestamp(source) ?? -1) + 1);
+    const read = () => this.db.prepare(`SELECT timestamp, quota_equivalent_cost_cents
+      FROM usage_events WHERE ${quotaConsumptionRange} ORDER BY timestamp ASC
+    `).all(source, start, upper).map((row) => ({
       source, timestamp: Number(row.timestamp),
       quotaEquivalentCostCents: row.quota_equivalent_cost_cents == null ? null : Number(row.quota_equivalent_cost_cents),
     }));
+    const rows = this.readCache ? this.readCache.get('events', `quota-consumption:${source}:${start}:${upper}`, [source], read) : read();
+    return rows.map(row => ({ ...row }));
+  }
+
+  getCycleApiUsage({ pool, cycle, now, cursorAccount, lastSample, antigravityGroup }) {
+    if (!Number.isFinite(cycle?.startAt) || !Number.isFinite(cycle?.endAt)) return null;
+    const end = Math.min(cycle.endAt, now + 1);
+    if (!(end > cycle.startAt)) return null;
+    const weekly = pool === "cursor-weekly";
+    const cursor = weekly || pool === "cursor-models" || pool === "other-models";
+    const matchedSource = cursor ? "cursor" : /^(codex|claude)-(?:300|10080)$/.exec(pool)?.[1];
+    const localSource = /^antigravity-quota-[a-f0-9]{24}$/.test(pool) ? "antigravity" : localQuotaUsagePools.get(pool);
+    const source = matchedSource || localSource;
+    if (!source || (cursor && !cursorAccount)) return null;
+    const matchesModel = source === "antigravity" ? quotaModelFilter(antigravityGroup) : null;
+    if (source === "antigravity" && !matchesModel) return null;
+    const observedWindow = localSource && ["antigravity", "zcode"].includes(localSource)
+      && cycle.key?.startsWith("reset:") && cycle.windowMinutes > 0 && Number.isFinite(cycle.scheduledEndAt);
+    if (!cycle.reference && !observedWindow) return null;
+    const cursorScope = weekly
+      ? `AND event_key GLOB 'cursor:v3:*' AND CASE WHEN json_valid(billing_basis)
+          THEN json_extract(billing_basis, '$.usageType') END = 'included'`
+      : "AND event_key NOT GLOB 'cursor:v3:*'";
+    this.prepareApiPrices();
+    const rows = this.db.prepare(`SELECT model, SUM(${apiCostSql}) AS costCents,
+        COUNT(${apiCostSql}) AS pricedRecords, COUNT(*) AS totalRecords,
+        MAX(CASE WHEN ${apiCostSql} > 0 THEN timestamp END) AS lastPricedAt
+      FROM usage_events WHERE ${quotaConsumptionRange} AND request_count > 0
+        ${cursor ? `AND account_key = ? AND pool = ? ${cursorScope}` : ""}
+      GROUP BY model ORDER BY model`)
+      .all(source, cycle.startAt, end, ...(cursor ? [cursorAccount, weekly ? "cursor-models" : pool] : []));
+    const usedPercent = lastSample?.usedPercent;
+    const validPercent = Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100;
+    // Antigravity estimates from the local costs of the selected model group.
+    // Other local sources have no mapping from requests to the selected pool.
+    const usage = { scope: localSource ? "local" : "pool", ...(matchesModel ? { modelGroup: antigravityGroup } : {}),
+      estimatedStart: Boolean(observedWindow || cycle.reference?.estimated),
+      cents: null, pricedRecords: 0, totalRecords: 0, theoreticalCents: null,
+      usedPercent: validPercent ? usedPercent : null, sampledAt: lastSample?.at ?? null, hasLaterUsage: false, models: [] };
+    for (const row of rows) {
+      if (matchesModel && !matchesModel(row.model)) continue;
+      if (row.costCents != null) usage.cents = (usage.cents ?? 0) + row.costCents;
+      usage.pricedRecords += row.pricedRecords;
+      usage.totalRecords += row.totalRecords;
+      if (usage.sampledAt != null && row.lastPricedAt > usage.sampledAt) usage.hasLaterUsage = true;
+      usage.models.push({ source, model: row.model, costCents: row.costCents,
+        count: row.totalRecords, unpriced: row.totalRecords - row.pricedRecords });
+    }
+    if ((!localSource || matchesModel) && usage.cents > 0 && usage.usedPercent > 0) {
+      const theoretical = usage.cents * 100 / usage.usedPercent;
+      if (Number.isFinite(theoretical)) usage.theoreticalCents = theoretical;
+    }
+    return usage;
   }
 
   getQuotaSamples({ source, start = 0, end = Number.MAX_SAFE_INTEGER, includeUnreliable = false, copy = true } = {}) {
     if (!this.readCache) return this.readQuotaSamples({ source, start, end, includeUnreliable });
     const samples = this.readCache.get("quota", JSON.stringify([source || null, includeUnreliable]), source ? [source] : null,
       () => this.readQuotaSamples({ source, start: Number.MIN_SAFE_INTEGER, includeUnreliable }));
-    const selected = samples.filter(sample => sample.timestamp >= start && sample.timestamp < end);
+    const lowerBound = timestamp => {
+      let lo = 0, hi = samples.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (samples[mid].timestamp < timestamp) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const selected = samples.slice(lowerBound(start), lowerBound(end));
     return copy ? selected.map(sample => ({ ...sample })) : selected;
   }
 
   readQuotaSamples({ source, start = 0, end = Number.MAX_SAFE_INTEGER, includeUnreliable = false } = {}) {
     if (this.loadCache("codex-provenance-samples-v1")) {
-      const codex = !source || source === "codex" ? this.db.prepare(`
-        SELECT * FROM codex_quota_observations WHERE timestamp >= ? AND timestamp < ?
-          ${includeUnreliable ? "" : "AND quality = 'valid'"} ORDER BY timestamp, sample_key
-      `).all(start, end).map(row => ({
-        source: "codex", pool: row.pool, timestamp: row.timestamp, bucket: row.timestamp,
-        usedPercent: row.used_percent, windowMinutes: row.window_minutes,
-        resetsAt: row.resets_at, startsAt: null, planType: row.plan_type,
-        sampleKey: row.sample_key, origin: row.origin, originPath: row.origin_path,
-        sessionId: row.session_id, recordIndex: row.record_index,
-        quality: row.quality,
-      })) : [];
-      const other = source === "codex" ? [] : this.db.prepare(`
+      // The combined timeline shares immutable Codex rows with the provider
+      // view. A write to another provider no longer decodes every observation.
+      let codex = [];
+      if (!source && this.readCache && this.db.isTransaction === false) {
+        codex = this.getQuotaSamples({ source: "codex", start, end, includeUnreliable, copy: false });
+      } else if (!source || source === "codex") {
+        codex = this.db.prepare(`
+          SELECT pool, timestamp, used_percent, window_minutes, resets_at, plan_type,
+            sample_key, origin, origin_path, session_id, record_index, quality
+          FROM codex_quota_observations WHERE timestamp >= ? AND timestamp < ?
+            ${includeUnreliable ? "" : "AND quality = 'valid'"} ORDER BY timestamp, sample_key
+        `).all(start, end).map(row => ({
+          source: "codex", pool: row.pool, timestamp: row.timestamp, bucket: row.timestamp,
+          usedPercent: row.used_percent, windowMinutes: row.window_minutes,
+          resetsAt: row.resets_at, startsAt: null, planType: row.plan_type,
+          sampleKey: row.sample_key, origin: row.origin, originPath: row.origin_path,
+          sessionId: row.session_id, recordIndex: row.record_index,
+          quality: row.quality,
+        }));
+      }
+      if (source === "codex") return codex;
+      const other = this.db.prepare(`
         SELECT * FROM quota_samples WHERE source != 'codex' AND timestamp >= ? AND timestamp < ?
           ${source ? "AND source = ?" : ""}
       `).all(start, end, ...(source ? [source] : [])).map(row => ({
@@ -918,7 +1350,8 @@ class UsageHistory {
     return samples.filter((s) => s.source !== "codex" || s.planType || s.timestamp < first || s.timestamp > last);
   }
 
-  queryEvents({ sources, query = "", offset = 0, limit = 40 } = {}) {
+  queryEvents({ sources, query = "", offset = 0, limit = 40, api = false } = {}) {
+    if (api) this.prepareApiPrices();
     const { where, params } = eventFilter({ sources, query });
     const total = Number(this.db.prepare(`SELECT COUNT(*) AS count FROM usage_events WHERE ${where}`).get(...params)?.count || 0);
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 40)));
@@ -933,15 +1366,16 @@ class UsageHistory {
       total,
       offset: safeOffset,
       limit: safeLimit,
-      events: rows.map(eventFromRow),
+      events: rows.map((row) => api ? publicApiEvent(eventFromRow(row), row.api_price) : eventFromRow(row)),
     };
   }
 
   *iterateEvents(options = {}) {
+    if (options.api) this.prepareApiPrices();
     const { where, params } = eventFilter(options);
     const statement = this.db.prepare(`SELECT * FROM usage_events WHERE ${where}
       ORDER BY timestamp DESC, source ASC, event_key ASC`);
-    for (const row of statement.iterate(...params)) yield eventFromRow(row);
+    for (const row of statement.iterate(...params)) yield options.api ? publicApiEvent(eventFromRow(row), row.api_price) : eventFromRow(row);
   }
 
   listPricingSnapshots(limit = 24) {
@@ -989,43 +1423,154 @@ class UsageHistory {
   saveQuotaSample(sample) {
     if (!sample?.source || !sample?.pool || !Number.isFinite(Number(sample.timestamp))) return;
     if (sample.source === "codex" && sample.sampleKey) {
-      this.db.prepare(`INSERT INTO codex_quota_observations (
-        sample_key, pool, timestamp, used_percent, window_minutes, resets_at, plan_type,
-        origin, origin_path, session_id, record_index, record_fingerprint, quality
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(sample_key) DO UPDATE SET origin_path = excluded.origin_path, quality = excluded.quality
-      `).run(sample.sampleKey, sample.pool, Math.trunc(sample.timestamp), sample.usedPercent,
-        sample.windowMinutes, sample.resetsAt, sample.planType || null,
-        sample.origin || "unknown", sample.originPath || null, sample.sessionId || null,
-        sample.recordIndex ?? null, sample.recordFingerprint || null, sample.quality || "unverified");
+      this.saveCodexObservation(sample);
       return;
     }
     const timestamp = Math.trunc(Number(sample.timestamp));
+    const source = String(sample.source);
+    const pool = String(sample.pool);
+    const minutes = sample.windowMinutes == null ? null : Math.trunc(finite(sample.windowMinutes));
+    const resetsAt = sample.resetsAt == null ? null : Math.trunc(finite(sample.resetsAt));
+    const startsAt = sample.startsAt == null ? null : Math.trunc(finite(sample.startsAt));
+    const usedPercent = sample.usedPercent == null ? null : finite(sample.usedPercent);
+    const point = quotaPoint({ timestamp, usedPercent, windowMinutes: minutes, resetsAt, startsAt, planType: sample.planType || null });
+    const latest = this.latestQuotaSample.get(source, pool);
+    if (latest && !quotaSampleKept(quotaPoint(latest), point)) return;
     // Keep reset boundaries even when both observations fall in one five-minute bucket.
-    const bucket = ["codex", "claude", "devin", "kimi"].includes(sample.source)
-      || (sample.source === "cursor" && sample.pool.includes(":")) ? timestamp : Math.floor(timestamp / 300_000) * 300_000;
-    this.insertQuota.run(
-      String(sample.source),
-      String(sample.pool),
-      bucket,
-      timestamp,
-      sample.usedPercent == null ? null : finite(sample.usedPercent),
-      sample.windowMinutes == null ? null : Math.trunc(finite(sample.windowMinutes)),
-      sample.resetsAt == null ? null : Math.trunc(finite(sample.resetsAt)),
-      sample.startsAt == null ? null : Math.trunc(finite(sample.startsAt)),
-      sample.planType || null,
-    );
+    const bucket = ["codex", "claude", "devin", "kimi", "zcode", "antigravity"].includes(source)
+      || (source === "cursor" && pool.includes(":")) ? timestamp : Math.floor(timestamp / 300_000) * 300_000;
+    this.insertQuota.run(source, pool, bucket, timestamp, usedPercent, minutes, resetsAt, startsAt, sample.planType || null);
+  }
+
+  saveCodexObservation(sample) {
+    const quality = sample.quality || "unverified";
+    if (this.codexObservationByKey.get(sample.sampleKey)) {
+      this.touchCodexObservation.run(sample.originPath || null, quality, sample.sampleKey);
+      return;
+    }
+    // Only chart-eligible readings are thinned. Conflicts and out-of-cycle
+    // observations stay, so a later rescan can still explain why they were excluded.
+    if (quality === "valid") {
+      const latest = this.latestValidCodexObservation.get(String(sample.pool));
+      if (latest && !quotaSampleKept(quotaPoint(latest), quotaPoint(sample))) return;
+    }
+    this.insertCodexObservation.run(sample.sampleKey, String(sample.pool), Math.trunc(sample.timestamp), sample.usedPercent,
+      sample.windowMinutes, sample.resetsAt, sample.planType || null,
+      sample.origin || "unknown", sample.originPath || null, sample.sessionId || null,
+      sample.recordIndex ?? null, sample.recordFingerprint || null, quality);
+  }
+
+  compactQuotaSamples() {
+    const events = Number(this.db.prepare("SELECT COUNT(*) AS n FROM usage_events").get().n);
+    const observationsBefore = Number(this.db.prepare("SELECT COUNT(*) AS n FROM codex_quota_observations").get().n);
+    const samplesBefore = Number(this.db.prepare("SELECT COUNT(*) AS n FROM quota_samples").get().n);
+    const sampleCounts = (table, group) => Object.fromEntries(this.db.prepare(
+      `SELECT ${group} AS key, COUNT(*) AS n FROM ${table} GROUP BY ${group}`
+    ).all().map((row) => [row.key, Number(row.n)]));
+    const observationsByPoolBefore = sampleCounts("codex_quota_observations", "pool");
+    const samplesBySourceBefore = sampleCounts("quota_samples", "source");
+    this.db.exec("BEGIN");
+    try {
+      this.compactCodexObservations();
+      this.compactStoredQuotaSamples();
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    const observationsAfter = Number(this.db.prepare("SELECT COUNT(*) AS n FROM codex_quota_observations").get().n);
+    const samplesAfter = Number(this.db.prepare("SELECT COUNT(*) AS n FROM quota_samples").get().n);
+    return {
+      events,
+      observations: { before: observationsBefore, after: observationsAfter, removed: observationsBefore - observationsAfter },
+      samples: { before: samplesBefore, after: samplesAfter, removed: samplesBefore - samplesAfter },
+      observationsByPool: { before: observationsByPoolBefore, after: sampleCounts("codex_quota_observations", "pool") },
+      samplesBySource: { before: samplesBySourceBefore, after: sampleCounts("quota_samples", "source") },
+    };
+  }
+
+  compactCodexObservations() {
+    const rows = this.db.prepare(`SELECT sample_key, pool, timestamp, used_percent, window_minutes, resets_at, plan_type, quality
+      FROM codex_quota_observations ORDER BY pool, timestamp, sample_key`).all();
+    const remove = this.db.prepare("DELETE FROM codex_quota_observations WHERE sample_key = ?");
+    let pool = null;
+    let kept = null;
+    for (const row of rows) {
+      if (row.quality !== "valid") continue;
+      const point = quotaPoint(row);
+      if (row.pool !== pool || quotaSampleKept(kept, point)) {
+        pool = row.pool;
+        kept = point;
+        continue;
+      }
+      remove.run(row.sample_key);
+    }
+  }
+
+  compactStoredQuotaSamples() {
+    const rows = this.db.prepare(`SELECT source, pool, bucket, timestamp, used_percent, window_minutes, resets_at, starts_at, plan_type
+      FROM quota_samples ORDER BY source, pool, timestamp, bucket`).all();
+    const remove = this.db.prepare("DELETE FROM quota_samples WHERE source = ? AND pool = ? AND bucket = ?");
+    let group = null;
+    let kept = null;
+    for (const row of rows) {
+      const point = quotaPoint(row);
+      const key = `${row.source}\0${row.pool}`;
+      if (key !== group || quotaSampleKept(kept, point)) {
+        group = key;
+        kept = point;
+        continue;
+      }
+      remove.run(row.source, row.pool, row.bucket);
+    }
   }
 
   saveBalanceSample(sample) {
     const values = [sample.timestamp, sample.total, sample.toppedUp, sample.granted];
     if (!sample.accountKey || !["CNY", "USD"].includes(sample.currency)
       || values.some((value) => value == null || !Number.isFinite(Number(value)))) throw new Error("余额采样无效");
+    const origin = sample.origin || "observed";
+    // A flat stretch only needs its start and a moving end. Connecting the last
+    // change straight to the next one would draw a slope across time the
+    // balance actually stayed still.
+    if (origin === "observed") {
+      const same = (row) => row && Number(row.total) === Number(sample.total)
+        && Number(row.topped_up) === Number(sample.toppedUp)
+        && Number(row.granted) === Number(sample.granted);
+      const recent = this.db.prepare(`SELECT timestamp, total, topped_up, granted FROM balance_samples
+        WHERE source = ? AND account_key = ? AND currency = ? AND origin = 'observed'
+        ORDER BY timestamp DESC LIMIT 2`).all(sample.source, sample.accountKey, sample.currency);
+      if (same(recent[0]) && recent[0].timestamp === sample.timestamp) return;
+      if (same(recent[0]) && same(recent[1])) {
+        const taken = this.db.prepare(`SELECT 1 FROM balance_samples
+          WHERE source = ? AND account_key = ? AND currency = ? AND timestamp = ?`).get(
+          sample.source, sample.accountKey, sample.currency, sample.timestamp);
+        if (taken) return;
+        this.db.prepare(`UPDATE balance_samples SET timestamp = ?
+          WHERE source = ? AND account_key = ? AND currency = ? AND timestamp = ? AND origin = 'observed'`)
+          .run(sample.timestamp, sample.source, sample.accountKey, sample.currency, recent[0].timestamp);
+        return;
+      }
+    }
     this.db.prepare(`INSERT INTO balance_samples (source, account_key, currency, timestamp, total, topped_up, granted, origin)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source, account_key, currency, timestamp)
       DO UPDATE SET total=excluded.total, topped_up=excluded.topped_up, granted=excluded.granted, origin=excluded.origin
       WHERE balance_samples.origin != 'observed' OR excluded.origin = 'observed'`)
-      .run(sample.source, sample.accountKey, sample.currency, sample.timestamp, sample.total, sample.toppedUp, sample.granted, sample.origin || "observed");
+      .run(sample.source, sample.accountKey, sample.currency, sample.timestamp, sample.total, sample.toppedUp, sample.granted, origin);
+  }
+
+  balanceBounds({ source = "deepseek", accountKey, currency, end = Date.now() + 1 } = {}) {
+    if (!accountKey) return { minAt: null, maxAt: null };
+    const row = this.db.prepare(`SELECT MIN(timestamp) AS minAt, MAX(timestamp) AS maxAt FROM balance_samples
+      WHERE source = ? AND account_key = ? AND currency = ? AND timestamp < ?`).get(source, accountKey, currency, end);
+    return { minAt: row?.minAt == null ? null : Number(row.minAt), maxAt: row?.maxAt == null ? null : Number(row.maxAt) };
+  }
+
+  listBalanceTimestamps({ source = "deepseek", accountKey, currency, end = Date.now() + 1 } = {}) {
+    if (!accountKey) return [];
+    return this.db.prepare(`SELECT timestamp FROM balance_samples
+      WHERE source = ? AND account_key = ? AND currency = ? AND timestamp < ?
+      ORDER BY timestamp`).all(source, accountKey, currency, end).map((row) => row.timestamp);
   }
 
   getBalanceSamples({ source = "deepseek", accountKey, currency, start = 0, end = Date.now() + 1 } = {}) {
@@ -1059,6 +1604,11 @@ class UsageHistory {
   }
 
   stats() {
+    const read = () => this.readStats();
+    return structuredClone(this.readCache ? this.readCache.get('events', 'stats', null, read) : read());
+  }
+
+  readStats() {
     const overall = this.db.prepare("SELECT COUNT(*) AS count, MIN(timestamp) AS earliest, MAX(timestamp) AS latest FROM usage_events").get();
     const sources = this.db.prepare("SELECT source, COUNT(*) AS count, MIN(timestamp) AS earliest, MAX(timestamp) AS latest FROM usage_events GROUP BY source").all();
     return {

@@ -84,5 +84,5 @@
       : `${date.getMonth() + 1}/${date.getDate()}`;
     return { label: `${full(start)}–${full(end - 1)}`, shortLabel };
   }
-  return { units, normalize, spec, labels };
+  return { units, normalize, spec, labels, shiftMonths };
 });

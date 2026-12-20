@@ -62,6 +62,8 @@ public sealed class QuotaTaskbarEvents : IDisposable {
         bool childEvent=kind >= 0x8000 && (objectId != 0 || childId != 0);
         if (childEvent) {
             if (hwnd == IntPtr.Zero) return;
+            uint pid; GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == owner) return;
             var root=GetAncestor(hwnd, 2);
             var rootName=new StringBuilder(64);
             GetClassName(root, rootName, rootName.Capacity);

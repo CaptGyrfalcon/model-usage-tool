@@ -144,6 +144,16 @@ test("uses hourly buckets for day and daily buckets for week/month", () => {
   assert.equal(buildTrendSeries(events, "month", now).length, 30);
 });
 
+test("provider summary API-equivalent amounts exclude bill-only rows and preserve known zero", () => {
+  const now = +new Date(2026, 7, 24, 12, 30);
+  const bill = { timestamp: now - 1000, model: "example", input: 100, costCents: 6 };
+  const priced = { timestamp: now - 2000, model: "example", input: 200, equivalentCostCents: 4 };
+  const free = { ...priced, equivalentCostCents: 0 };
+  assert.equal(buildTrendSeries([bill], "week", now).at(-1).pricedEquivalentCostCents, null);
+  assert.equal(buildTrendSeries([free], "week", now).at(-1).pricedEquivalentCostCents, 0);
+  assert.equal(buildTrendSeries([bill, priced], "week", now).at(-1).pricedEquivalentCostCents, 4);
+});
+
 test("splits trend buckets into Fast and non-Fast, folding unknown speed into non-Fast", () => {
   const now = new Date(2026, 7, 24, 12, 30).getTime();
   const hour = new Date(2026, 7, 24, 12, 5).getTime();

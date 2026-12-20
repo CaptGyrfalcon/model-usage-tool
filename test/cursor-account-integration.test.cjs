@@ -83,8 +83,9 @@ test('live collection switches old/new/old, preserves history and never replays 
     assert.doesNotMatch(JSON.stringify(fresh), /must-not-leak|private|synthetic-refresh|signature/);
     const beforeTier = history.getEvents({sources:'cursor'}).find(e=>e.accountKey===fresh.accountKey);
     assert.equal(beforeTier.fastKnown,false);
-    assert.equal(fresh.cursorModels.equivalentQuota.usedCents,beforeTier.equivalentCostCents);
-    assert.equal(fresh.cursorModels.equivalentQuota.inferredTotalCents,beforeTier.equivalentCostCents*10);
+    assert.equal(fresh.cursorModels.officialPercentUsed, 10);
+    assert.equal(fresh.cursorModels.percentRemaining, 90);
+    assert.equal(fresh.cursorModels.equivalentQuota, undefined);
     history.db.prepare(`INSERT INTO cursor_local_turns VALUES(?,?,?,?,?,?,?,?,?)`).run(fresh.accountKey,'synthetic-turn',
       'synthetic-composer',now-31000,'grok-4.7',1,'high','256k',now);
     history.db.prepare('INSERT INTO cursor_local_calls VALUES(?,?,?,?)').run(fresh.accountKey,'synthetic-call','synthetic-turn',now-30000);
@@ -97,9 +98,7 @@ test('live collection switches old/new/old, preserves history and never replays 
     assert.equal(afterTier.pricingSnapshotId,beforeTier.pricingSnapshotId);
     assert.equal(repeated.costs.cycleCents,0);assert.equal(repeated.cursorModels.percentUsed,10);
     assert.equal(repeated.costs.cycleEquivalent.equivalentCostCents,afterTier.equivalentCostCents);
-    assert.equal(repeated.cursorModels.equivalentQuota.usedCents,afterTier.equivalentCostCents);
-    assert.equal(repeated.cursorModels.equivalentQuota.inferredTotalCents,afterTier.equivalentCostCents*10);
-    assert.equal(repeated.cursorModels.equivalentQuota.unknownFastCount,0);
+    assert.equal(repeated.cursorModels.percentRemaining, fresh.cursorModels.percentRemaining);
     history.saveCache(`cursor-snapshot:${fresh.accountKey}`,repeated);
     assert.deepEqual(history.getEvents({sources:'cursor'}).filter(e=>e.accountKey===old.accountKey),oldHistoryBefore);
     const graph = getQuotaTimeline({ pool: 'cursor-weekly', now: Date.now()+1000 });
@@ -109,14 +108,14 @@ test('live collection switches old/new/old, preserves history and never replays 
     const failure = await fetchCursorSnapshot(catalog);
     assert.equal(failure.usageStatus.ok, false); assert.equal(failure.usageStatus.sampledAt, repeated.usageStatus.sampledAt);
     assert.equal(failure.tokens.today.total, 1340); assert.equal(failure.eventCount, 2);
-    assert.deepEqual(failure.cursorModels.equivalentQuota,{...repeated.cursorModels.equivalentQuota,stale:true});
+    assert.equal(failure.cursorModels.percentRemaining, repeated.cursorModels.percentRemaining);
     statusFail = true;
     const fallback = await fetchCursorSnapshot(catalog);
     assert.equal(fallback.cursorModels.percentUsed, 10); assert.equal(fallback.cursorModels.quotaEstimate.inferredTotalCents, null);
     assert.equal(fallback.cursorModels.resetsAt, weekEnd);
     statusFail = false; billsFail = false; resetOffset = day;
     const resetSnapshot=await fetchCursorSnapshot(catalog);
-    assert.equal(resetSnapshot.cursorModels.equivalentQuota.inferredTotalCents,null);
+    assert.equal(resetSnapshot.cursorModels.resetsAt, weekEnd + day);
     const boundaries = history.getQuotaSamples({ source: 'cursor' }).filter(p=>p.pool.startsWith('cursor-weekly:'));
     assert.ok(boundaries.some(p=>p.resetsAt===weekEnd)); assert.ok(boundaries.some(p=>p.resetsAt===weekEnd+day));
     switchAccount('old');

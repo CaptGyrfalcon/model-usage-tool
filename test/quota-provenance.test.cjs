@@ -24,18 +24,19 @@ function fixture(t) {
   history.saveCache('codex-provenance-samples-v1', { at: base });
   return { dir, history };
 }
-test('different sessions at the same time coexist; rescans and archive moves are idempotent', t => {
+test('identical readings inside the quiet interval collapse; a kept row still follows its archive move', t => {
   const { dir, history } = fixture(t);
   for (const id of ['a', 'b']) fs.writeFileSync(path.join(dir, 'sessions', id + '.jsonl'), record(base, 1));
   const ingest = scan => scan.quotaSamples.forEach(s => history.saveQuotaSample(s));
   ingest(new CodexUsageScanner(dir).scan());
-  assert.equal(history.getQuotaSamples().length, 2);
-  assert.equal(new Set(history.getQuotaSamples().map(s => s.sampleKey)).size, 2);
+  assert.equal(history.getQuotaSamples().length, 1);
+  const kept = history.getQuotaSamples()[0];
   fs.mkdirSync(path.join(dir, 'archived_sessions'));
-  fs.renameSync(path.join(dir, 'sessions/a.jsonl'), path.join(dir, 'archived_sessions/a.jsonl'));
+  fs.renameSync(kept.originPath, path.join(dir, 'archived_sessions', path.basename(kept.originPath)));
   ingest(new CodexUsageScanner(dir).scan());
-  assert.equal(history.getQuotaSamples().length, 2);
-  assert.match(history.getQuotaSamples().find(s => s.sessionId === 'a').originPath, /archived_sessions/);
+  assert.equal(history.getQuotaSamples().length, 1);
+  assert.equal(history.getQuotaSamples()[0].sampleKey, kept.sampleKey);
+  assert.match(history.getQuotaSamples()[0].originPath, /archived_sessions/);
 });
 test('incremental timestamp conflicts invalidate earlier samples, preserve all originals, and cannot become live quota', t => {
   const { dir, history } = fixture(t);

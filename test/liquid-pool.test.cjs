@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { codexPool, combinedTank, damageParts, refreshEffectDuration, refreshSpend, sizeScales } = require("../src/renderer/liquid-pool.js");
+const { codexPool, combinedTank, damageParts, dualWindowLevels, refreshEffectDuration, refreshSpend, sizeScales } = require("../src/renderer/liquid-pool.js");
 
 test("combines Codex rolling windows into immediately usable and weekly-only water", () => {
   const pool = codexPool([
@@ -33,6 +33,15 @@ test("does not invent a quarter-week five-hour tank when the short window has no
   assert.equal(pool.shortCapacityCents, null);
   assert.equal(pool.remaining, 0);
   assert.equal(pool.weeklyOnlyRemaining, 73);
+});
+
+test("dual-window visual layers cap immediately usable quota by the weekly remainder", () => {
+  assert.deepEqual(dualWindowLevels(70, 80), { total: 70, immediate: 24 });
+  assert.deepEqual(dualWindowLevels(5, 80), { total: 5, immediate: 5 });
+  assert.deepEqual(dualWindowLevels(0, 80), { total: 0, immediate: 0 });
+  assert.deepEqual(dualWindowLevels(70, 0), { total: 70, immediate: 0 });
+  assert.deepEqual(dualWindowLevels(70, null), { total: 70, immediate: null });
+  assert.deepEqual(dualWindowLevels(null, 80), { total: 80, immediate: null });
 });
 
 test("normalizes tank shapes and clips a closed path for each vessel", () => {

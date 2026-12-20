@@ -17,7 +17,7 @@ app.whenReady().then(async () => {
     settings.orbMode=false;settings.compact=false;settings.modelView='list';overviewExpanded.add('devin');render();
     const d = snapshot.data;
     if (!d) throw new Error('Synthetic snapshot did not load');
-    results.card = document.getElementById('devinPool').innerText.includes('SWE-2');
+    results.card = document.getElementById('devinPool').innerText.includes('Devin 服务端');
     results.glance = document.querySelectorAll('#devinPool .ov-window .ov-ring').length === 2;
     results.sources = document.querySelectorAll('[data-source="devin"]').length === 2
       && !!document.querySelector('[data-event-source="devin"]') && !!document.querySelector('[data-pricing-source="devin"]');
@@ -33,7 +33,7 @@ app.whenReady().then(async () => {
     results.events = document.getElementById('eventList').textContent.includes('Devin');
     settings.activeTab='pricing';settings.pricingSource='devin';await loadPricingCatalog();render();
     results.prices = document.getElementById('pricingList').innerText.includes('SWE');
-    results.priceNote = document.getElementById('pricingNote').innerText.includes('原价');
+    results.priceNote = document.getElementById('pricingNote').innerText.includes('官方 API 价格');
     settings.activeTab='levels';settings.quotaLevelPool='devin-1440';await loadQuotaTimeline();render();
     results.dailyLevel = quotaTimeline.pool === 'devin-1440' && quotaTimeline.cycle.reference.estimated
       && quotaTimeline.cycle.endAt - quotaTimeline.cycle.startAt === 86400000;

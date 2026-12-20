@@ -5,10 +5,11 @@ const KIMI_CN_PRICING_URL = 'https://www.kimi.com/membership/pricing?tab=api';
 const KIMI_EN_PRICING_URL = 'https://www.kimi.ai/membership/pricing?tab=api';
 const KIMI_MODELS_URL = 'https://www.kimi.ai/help/kimi-code/models';
 const KIMI_CACHE_URL = 'https://platform.kimi.ai/docs/guide/kimi-k3-quickstart';
-const KIMI_PRICING_VERSION = 'kimi-official-catalog-2026-10-24';
+const KIMI_PRICING_VERSION = 'kimi-official-catalog-2026-12-02';
 const ALIASES = { 'k3': 'kimi-k3', 'k3-256k': 'kimi-k3',
+  'kimi-for-coding': 'kimi-k2.7-code',
   'kimi-for-coding-highspeed': 'kimi-k2.7-code-highspeed' };
-const CODE_THINKING_MODELS = ['k3', 'k3-256k', 'k3.1-pro', 'k3.1-pro-highspeed'];
+const CODE_FALLBACK_MODELS = ['k3', 'k3-256k'];
 const VERIFIED_RATES = {
   'kimi-k3': { input: 3, cacheRead: .3, output: 15, cacheWrite: 3, cacheWrite1h: 6 },
   'k3.1-pro': { input: 2, cacheRead: .2, output: 10, cacheWrite: 2, cacheWrite1h: null },
@@ -144,8 +145,11 @@ function priceKimiEvent(event, snapshot, fallbackSnapshot) {
   };
   const key = String(event.model || '').toLowerCase();
   if (!Object.hasOwn(VERIFIED_RATES, key) && !Object.hasOwn(ALIASES, key)) return unavailable;
-  // Official Code docs: thinking OFF silently routes K3 to unpriced K2.8.
-  if (CODE_THINKING_MODELS.includes(key) && !['low', 'high', 'max'].includes(event.effort)) return unavailable;
+  // Code K3 can route to K2.8 with thinking disabled. K3.1 Pro instead rejects
+  // those requests, so a completed K3.1 Pro call can be priced without an effort label.
+  const isK31 = key.startsWith('k3.1-');
+  const needsThinkingEvidence = CODE_FALLBACK_MODELS.includes(key) || (isK31 && event.effort != null);
+  if (needsThinkingEvidence && !['low', 'high', 'max'].includes(event.effort)) return unavailable;
   if (event.fast === true && !key.endsWith('-highspeed')) return unavailable;
   for (const selected of [snapshot, fallbackSnapshot]) {
     const rate = selected?.modelsBySource?.kimi?.[key]?.standard?.short;
@@ -168,8 +172,8 @@ function priceKimiEvent(event, snapshot, fallbackSnapshot) {
     const total = parts.inputCostCents + parts.cacheCostCents + parts.outputCostCents;
     return { ...unavailable, ...parts, equivalentCostCents: total,
       equivalentCostLowCents: total, equivalentCostHighCents: total,
-      pricingSnapshotId: selected?.id || null, pricingStatus: key.startsWith('k3.1-') ? 'official-k31-api-equivalent'
-        : key.includes('k2.') || key === 'kimi-for-coding-highspeed' ? 'official-k2-api-equivalent' : 'official-k3-api-equivalent' };
+      pricingSnapshotId: selected?.id || null, pricingStatus: isK31 ? 'official-k31-api-equivalent'
+        : key.includes('k2.') || key === 'kimi-for-coding' || key === 'kimi-for-coding-highspeed' ? 'official-k2-api-equivalent' : 'official-k3-api-equivalent' };
   }
   return unavailable;
 }

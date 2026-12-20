@@ -144,7 +144,7 @@ test("SWE list-priced usage reaches models, trends, receipts and filtered export
   assert.ok(Math.abs(total - 1110) < 1e-8);
   const receipt = getReceipt(history, { date: "2026-10-10", source: "devin", period: "day" });
   assert.equal(receipt.rows.length, 1);
-  assert.equal(receipt.rows[0].source, "devin"); assert.match(receipt.costNote, /非 Devin 订阅扣费/);
+  assert.equal(receipt.rows[0].source, "devin"); assert.match(receipt.costNote, /官方 API 价格/);
   for (const kind of ["csv", "json"]) {
     const output = path.join(dir, `export.${kind}`);
     assert.equal(exportUsageEvents(history, { filePath: output, kind, source: "devin" }).count, 1);

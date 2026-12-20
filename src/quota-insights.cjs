@@ -1,3 +1,4 @@
+const { remaining: officialRemaining } = require("./renderer/official-quota.js");
 const MIN_FORECAST_WINDOW_MS = 5 * 60_000;
 
 function finite(value) {
@@ -53,9 +54,8 @@ function buildQuotaInsights(data, now = Date.now()) {
     const shared = data.subscriptionKind === "x-subscription";
     const resetsAt = finite(pool.resetsAt) ?? (shared ? null : cursorResetsAt);
     const startAt = finite(pool.startsAt) ?? (shared ? null : cursorStartAt);
-    const expired = pool.expired || (resetsAt != null && resetsAt <= now);
-    const usedPercent = expired ? null : clampPercent(pool.percentUsed);
-    const remainingPercent = expired ? null : clampPercent(pool.percentRemaining) ?? (usedPercent == null ? null : Math.max(0, 100 - usedPercent));
+    const remainingPercent = officialRemaining({ ...pool, resetsAt }, now);
+    const usedPercent = remainingPercent == null ? null : 100 - remainingPercent;
     insights.push({
       id,
       label,
@@ -70,12 +70,13 @@ function buildQuotaInsights(data, now = Date.now()) {
   windows.forEach((window, index) => {
     const windowMinutes = finite(window.windowMinutes);
     const resetsAt = finite(window.resetsAt);
-    const usedPercent = clampPercent(window.usedPercent) ?? (100 - (clampPercent(window.percentRemaining) ?? 100));
+    const remainingPercent = officialRemaining(window, now);
+    const usedPercent = remainingPercent == null ? null : 100 - remainingPercent;
     insights.push({
       id: windowMinutes != null ? `codex-${windowMinutes}` : `codex-${window.slot || index}`,
       label: codexLabel(window, index, windows.length),
       usedPercent,
-      remainingPercent: clampPercent(window.percentRemaining) ?? Math.max(0, 100 - usedPercent),
+      remainingPercent,
       resetsAt,
       forecast: forecastQuota({
         usedPercent,
@@ -109,12 +110,13 @@ function buildQuotaInsights(data, now = Date.now()) {
   for (const window of data.claude?.quota?.windows || []) {
     const windowMinutes = finite(window.windowMinutes);
     const resetsAt = finite(window.resetsAt);
-    const usedPercent = clampPercent(window.usedPercent);
+    const remainingPercent = officialRemaining(window, now);
+    const usedPercent = remainingPercent == null ? null : 100 - remainingPercent;
     insights.push({
       id: `claude-${windowMinutes}`,
       label: windowMinutes <= 360 ? "Claude 5 小时" : "Claude 每周",
       usedPercent,
-      remainingPercent: usedPercent == null ? null : 100 - usedPercent,
+      remainingPercent,
       resetsAt,
       resetEstimated: true,
       forecast: forecastQuota({ usedPercent, startAt: finite(window.startsAt), resetsAt }, now),
@@ -135,6 +137,20 @@ function buildQuotaInsights(data, now = Date.now()) {
       startEstimated: true, forecast: data.kimi.subscription?.cached
         ? { status: "unknown", exhaustionAt: null }
         : forecastQuota({ usedPercent: window.usedPercent, startAt: window.startsAt, resetsAt: window.resetsAt }, now) });
+  }
+  for (const window of data.zcode?.quota?.windows || []) {
+    if (window.expired || window.notStarted || window.inactive) continue;
+    insights.push({ id: window.id, label: `ZCode ${window.name}`,
+      usedPercent: window.usedPercent, remainingPercent: window.percentRemaining, resetsAt: window.resetsAt,
+      startEstimated: false, forecast: data.zcode.subscription?.cached || window.cached || window.kind === 'token-bucket'
+        ? { status: "unknown", exhaustionAt: null }
+        : forecastQuota({ usedPercent: window.usedPercent, startAt: window.startsAt, resetsAt: window.resetsAt }, now) });
+  }
+  for (const w of data.antigravity?.quota?.windows || []) {
+    if (w.expired || w.inactive) continue;
+    insights.push({ id: w.id, label: `Antigravity ${w.name}`, usedPercent: w.usedPercent,
+      remainingPercent: w.percentRemaining, resetsAt: w.resetsAt,
+      forecast: { status: 'unknown', exhaustionAt: null } });
   }
   insights.sort((a, b) => {
     const order = { "cursor-models": 0, "cursor-api": 1, cursor: 1, "codex-300": 2, "codex-10080": 3, "claude-300": 4, "claude-10080": 5 };

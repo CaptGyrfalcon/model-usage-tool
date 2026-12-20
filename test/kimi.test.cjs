@@ -9,7 +9,7 @@ const { builtInSnapshot, priceEvent } = require('../src/pricing.cjs');
 const { buildModelUsage, getTrendUsage } = require('../src/lib.cjs');
 const { buildQuotaTimeline, livePointsFromSnapshot } = require('../src/quota-timeline.cjs');
 const { buildQuotaInsights } = require('../src/quota-insights.cjs');
-const { meterRows } = require('../src/taskbar-meters.cjs');
+const { meterRows, meterRings } = require('../src/taskbar-meters.cjs');
 const { flattenPricingSnapshot } = require('../src/pricing-table.cjs');
 const { getReceipt } = require('../src/receipt.cjs');
 
@@ -100,7 +100,7 @@ test('Kimi wire records deduplicate response updates and forks while retaining r
 
 test('Kimi history totals feed models, trends and receipts; missing catalog never borrows Cursor pricing', t => {
   const { history } = fixture(t), now = Date.now();
-  const e = { source: 'kimi', eventKey: 'kimi:synthetic', timestamp: now - 1000, model: 'kimi-for-coding',
+  const e = { source: 'kimi', eventKey: 'kimi:synthetic', timestamp: now - 1000, model: 'kimi-k2.8',
     input: 10, output: 3, cacheRead: 20, cacheWrite: 2, fastKnown: false, count: 1 };
   const pricing = builtInSnapshot(now);
   pricing.models[e.model] = { standard: { short: { input: 10, output: 10, cacheRead: 10, cacheWrite: 10 } } };
@@ -136,19 +136,58 @@ test('installed Kimi desktop wire 1.5 imports final metadata, subagents and inhe
   assert.equal(history.getEvents({ sources: 'kimi' }).length, 3);
 });
 
-test('Kimi monthly history has no invented pace and stale quota never becomes a fresh point or dollar balance', () => {
-  const now = Date.now(), subscription = kimi.normalizeStatus(payload(now), now);
+test('Kimi monthly history can estimate pace without inventing a quota balance or a forecast', () => {
+  const now = new Date(2026, 10, 22, 15).getTime(), subscription = kimi.normalizeStatus(payload(now), now);
   subscription.quota.windows.forEach(w => { w.pool = `${w.id}:account`; });
   const data = { kimi: { subscription, quota: subscription.quota } };
   const samples = livePointsFromSnapshot(data, now);
   assert.equal(samples.length, 4);
   const monthly = buildQuotaTimeline(samples, { pool: 'kimi-month-total', now });
-  assert.equal(monthly.cycle.reference, null);
+  assert.deepEqual(monthly.cycle.reference, {
+    startAt: new Date(2026, 10, 7, 15).getTime(), endAt: subscription.quota.windows[2].resetsAt,
+    estimated: true, basis: 'subscription-month',
+  });
   const insights = buildQuotaInsights(data, now);
   assert.equal(insights.find(w => w.id === 'kimi-month-total').forecast.status, 'unknown');
   assert.ok(meterRows({ data }, now).rows.find(w => w.label === 'Kimi').meters.every(w => w.remainingCents === null));
   subscription.cached = true;
   assert.equal(livePointsFromSnapshot(data, now).length, 0);
+});
+
+test('Kimi taskbar and timeline use the same monthly start across a short month', async t => {
+  const { history, file } = fixture(t);
+  const at = (month, day) => new Date(2026, month - 1, day, 15).getTime();
+  const now = at(2, 14), resetsAt = at(2, 28), priorReset = at(1, 31);
+  const { accountKey } = kimi.readCredential(file);
+  const totalPool = `kimi-month-total:${accountKey}`;
+  for (const [pool, reset, timestamp] of [[totalPool, priorReset, at(1, 25)],
+    ['kimi-month-total:another-account', at(1, 29), at(1, 28)]]) {
+    history.saveQuotaSample({ source: 'kimi', pool, resetsAt: reset, timestamp, usedPercent: 50 });
+  }
+  const data = payload(now);
+  for (const key of ['limit_month_total', 'limit_month_code']) data.usages[key].reset_time = new Date(resetsAt).toISOString();
+  const subscription = await kimi.fetchSubscription(history, { file, now, fetchImpl: async () => ({ ok: true, json: async () => data }) });
+  const ring = meterRings({ data: { kimi: subscription } }, now).rings.find(r => r.id === 'kimi');
+  assert.equal(ring.pace, 50);
+  assert.equal(ring.paceEstimated, true);
+  assert.equal(ring.shortPace, 20);
+  assert.equal(ring.shortPaceEstimated, false);
+  assert.equal(ring.details.find(w => w.label === '月度 Code').pace, null, 'ambiguous month end needs history for this pool');
+  const samples = history.getQuotaSamples({ source: 'kimi' }).filter(w => w.pool.endsWith(`:${accountKey}`));
+  const timeline = buildQuotaTimeline(samples, { pool: 'kimi-month-total', now });
+  assert.deepEqual(timeline.cycle.reference, { startAt: priorReset, endAt: resetsAt, estimated: true, basis: 'previous-reset' });
+  const cached = await kimi.fetchSubscription(history, { file, now: now + 1000, cachedOnly: true });
+  assert.equal(cached.quota.windows.find(w => w.pool === totalPool).paceStartAt, priorReset);
+  assert.equal(cached.sampledAt, now);
+});
+
+test('Kimi suppresses a monthly reference if a new deadline appears before the previous reset', () => {
+  const pool = 'kimi-month-code:synthetic';
+  const at = (month, day) => new Date(2026, month - 1, day, 15).getTime();
+  const samples = [[at(10, 22), at(11, 22)], [at(11, 20), at(12, 18)], [at(11, 25), at(12, 18)]]
+    .map(([timestamp, resetsAt]) => ({ source: 'kimi', pool, timestamp, resetsAt, usedPercent: 10 }));
+  const timeline = buildQuotaTimeline(samples, { pool: 'kimi-month-code', now: at(11, 25) });
+  assert.equal(timeline.cycle.reference, null, 'later samples cannot hide an early reset');
 });
 
 test('desktop agent-loop is replaced by step-bound actual request evidence without double-counting usage records or forks', async t => {
@@ -159,7 +198,7 @@ test('desktop agent-loop is replaced by step-bound actual request evidence witho
   const step = (n, model, effort, id) => {
     put('context.append_loop_event', { event: { type: 'step.begin', uuid: `step-${n}`, turnId: 0, step: n } });
     put('llm.request', { kind: 'loop', model, modelAlias: `kimi-code/${model}`, thinkingEffort: effort, turnStep: `0.${n}` });
-    put('usage.record', { model: `kimi-code/${model}`, usage, usageScope: 'turn' });
+    put('usage.record', { model: 'kimi-code/k3.1-pro-highspeed', usage, usageScope: 'turn' });
     put('agent.message.appended', { message: { message: { role: 'assistant', content: 'private-answer' },
       meta: { messageId: id, model: { provider: 'agent-loop', model: 'agent-loop' }, usage } } });
     put('context.append_loop_event', { event: { type: 'step.end', uuid: `step-${n}`, turnId: 0, step: n, messageId: id, usage } });
@@ -202,6 +241,44 @@ test('desktop missing or mismatched request evidence leaves the model unknown in
   fs.writeFileSync(path.join(dir, 'wire.jsonl'), rows.map(JSON.stringify).join('\n') + '\n');
   const scan = await new kimi.KimiUsageScanner(dir).scan();
   assert.equal(scan.events.length, 1); assert.equal(scan.events[0].model, 'unknown'); assert.equal(scan.events[0].effort, null);
+});
+
+test('desktop usage.record supplies a model only for a matching completed step in the same agent', async t => {
+  const { dir } = fixture(t), now = Date.now(), file = path.join(dir, 'wire.jsonl');
+  const rows = [], usage = { inputOther: 10, output: 3, inputCacheRead: 20, inputCacheCreation: 0 };
+  const push = (agentId, row) => rows.push({ ...row, agentId, time: now + rows.length });
+  const loop = (agentId, step, type, extra = {}) => push(agentId, { type: 'context.append_loop_event',
+    event: { type, turnId: '0', step, uuid: `${agentId}-${step}`, ...extra } });
+  const begin = (agentId, step) => loop(agentId, step, 'step.begin');
+  const end = (agentId, step, extra) => loop(agentId, step, 'step.end', { messageId: `${agentId}-reply-${step}`, usage, ...extra });
+  const record = (agentId, model, extra) => push(agentId, { type: 'usage.record', usageScope: 'turn', usage,
+    model: `kimi-code/${model}`, ...extra });
+
+  begin('main', 1);
+  begin('child', 1);
+  record('child', 'k3');
+  record('main', 'k3.1-pro-highspeed', { usage: { ...usage, inputCacheRead: 19 } });
+  end('main', 1); // Equal usage from the child cannot identify the main request.
+  end('child', 1);
+  begin('main', 2);
+  record('main', 'k3.1-pro-highspeed', { usageScope: 'session' });
+  record('main', 'kimi-for-coding');
+  end('main', 2);
+  begin('main', 3);
+  record('main', 'k3');
+  record('main', 'k3.1-pro-highspeed');
+  end('main', 3); // Two model names for the same usage are ambiguous.
+  begin('main', 4);
+  record('main', 'k3.1-pro-highspeed');
+  end('main', 4, { uuid: 'different-step' });
+  begin('main', 5);
+  record('main', 'k3.1-pro-highspeed'); // Unfinished steps produce no event.
+
+  fs.writeFileSync(file, rows.map(JSON.stringify).join('\n') + '\n');
+  const scan = await kimi.scanFile(file);
+  assert.equal(scan.errors, false);
+  assert.deepEqual(scan.events.map(event => event.model), ['unknown', 'k3', 'kimi-for-coding', 'unknown', 'unknown']);
+  assert.ok(scan.events.every(event => event.effort === null && event.count === 1));
 });
 
 test('Kimi credential rotation preserves JWT identity and an in-flight account switch cannot replay the old quota', async t => {

@@ -99,7 +99,13 @@ test("quota caches retain fractional/zero values, observe quality changes and th
   history.saveQuotaSample({ source: "cursor", pool: "cursor-models", timestamp: 2000, usedPercent: 12.5 });
   history.getQuotaSamples({ source: "codex" });
   assert.equal(reads, before);
+  const row = history.getQuotaSamples({ source: "codex", copy: false })[0];
+  assert.equal(history.getQuotaSamples({ copy: false }).find(s => s.source === "codex"), row);
+  assert.equal(history.getQuotaSamples({ start: 2000, end: 2001 }).length, 2);
+  // Both Cursor readings share one five-minute bucket, which now ends at 2000.
+  assert.equal(history.getQuotaSamples({ end: 2000 }).length, 0);
   history.db.exec("UPDATE codex_quota_observations SET quality='conflicting-timestamp'");
+  assert.equal(history.getQuotaSamples().some(s => s.source === "codex"), false);
   assert.equal(history.getQuotaSamples({ source: "codex" }).length, 0);
   assert.equal(history.getQuotaSamples({ source: "codex", includeUnreliable: true }).length, 1);
 });

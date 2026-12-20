@@ -30,55 +30,93 @@ function selection(config) {
 
 // SQL projects metadata only. Neither conversation bodies nor raw credentials
 // leave this reader. The JWT is used exclusively to derive the account hash.
-function readFrame(now, file = process.env.CURSOR_STATE_DB || path.join(process.env.APPDATA || '', 'Cursor/User/globalStorage/state.vscdb')) {
-  if (!fs.existsSync(file)) throw new Error('Cursor 参数采样暂不可用');
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    db.exec('PRAGMA busy_timeout=100; BEGIN');
-    const token = db.prepare("SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'").get()?.value;
-    const claims = JSON.parse(Buffer.from(String(token || '').split('.')[1] || '', 'base64url').toString('utf8'));
-    const account = accountKey(claims.sub);
-    const globalConfig = db.prepare(`SELECT json_extract(value,'$.aiSettings.modelConfig.composer') config
-      FROM ItemTable WHERE key=? AND json_valid(value)`)
-      .get('src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser')?.config;
-    const globalParameters = globalConfig ? selection(JSON.parse(globalConfig)) : null;
-    const headers = db.prepare('SELECT composerId,createdAt,lastUpdatedAt FROM composerHeaders ORDER BY lastUpdatedAt DESC LIMIT 64').all();
-    const config = db.prepare(`SELECT json_extract(value,'$.modelConfig') config,
-      json_extract(value,'$.status') status,json_extract(value,'$.latestChatGenerationUUID') latestGeneration,
-      json_extract(value,'$.chatGenerationUUID') generation FROM cursorDiskKV WHERE key=? AND json_valid(value)`);
-    const bubbles = db.prepare(`SELECT json_extract(value,'$.bubbleId') bubble,
-      json_extract(value,'$.requestId') request, json_extract(value,'$.type') type,
-      json_extract(value,'$.createdAt') created, json_extract(value,'$.startedAtMs') started,
-      json_extract(value,'$.completedAtMs') completed, json_type(value,'$.toolFormerData') toolType,
-      json_type(value,'$.thinking') thinkingType,
-      json_extract(value,'$.modelInfo.modelName') model
-      FROM cursorDiskKV WHERE key>=? AND key<? AND json_valid(value)`);
-    const composers = headers.map(h => {
-      const composer = hash(`cursor-composer:${h.composerId}`);
-      const metadata = config.get(`composerData:${h.composerId}`);
-      const raw = metadata?.config;
-      const generation = metadata?.latestGeneration || metadata?.generation;
-      const prefix = `bubbleId:${h.composerId}:`;
-      // Dormant conversations still establish a parameter baseline for their
-      // next submission; only recently active headers need bubble projection.
-      const rows = (Number(h.lastUpdatedAt) >= now - RETENTION ? bubbles.all(prefix, `${prefix}\uffff`) : []).map(b => ({
-        key: hash(`cursor-bubble:${b.bubble}`),
-        requestKey: b.request ? hash(`cursor-turn:${account}:${b.request}`) : null,
-        type: b.type, at: b.type === 1 ? Date.parse(b.created) : Number(b.started) || Date.parse(b.created),
-        completedAt: b.completed == null ? null : Number(b.completed),
-        isTool: b.toolType != null && b.toolType !== 'null',
-        isThinking: b.thinkingType != null && b.thinkingType !== 'null',
-        model: b.model ? modelName(b.model) : null,
-      })).filter(b => Number.isFinite(b.at) && b.at >= now - RETENTION && b.at <= now);
-      return { composer, createdAt: Number(h.createdAt), parameters: raw ? selection(JSON.parse(raw)) : null, bubbles: rows,
-        status: ['generating','completed','aborted','error'].includes(metadata?.status) ? metadata.status : null,
-        generationKey: generation ? hash(`cursor-turn:${account}:${generation}`) : null };
+function projectFrame(db, now) {
+  let expires = Infinity;
+  const token = db.prepare("SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'").get()?.value;
+  const claims = JSON.parse(Buffer.from(String(token || '').split('.')[1] || '', 'base64url').toString('utf8'));
+  const account = accountKey(claims.sub);
+  const globalConfig = db.prepare(`SELECT json_extract(value,'$.aiSettings.modelConfig.composer') config
+    FROM ItemTable WHERE key=? AND json_valid(value)`)
+    .get('src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser')?.config;
+  const globalParameters = globalConfig ? selection(JSON.parse(globalConfig)) : null;
+  const headers = db.prepare('SELECT composerId,createdAt,lastUpdatedAt FROM composerHeaders ORDER BY lastUpdatedAt DESC LIMIT 64').all();
+  const config = db.prepare(`SELECT json_extract(value,'$.modelConfig') config,
+    json_extract(value,'$.status') status,json_extract(value,'$.latestChatGenerationUUID') latestGeneration,
+    json_extract(value,'$.chatGenerationUUID') generation FROM cursorDiskKV WHERE key=? AND json_valid(value)`);
+  const bubbles = db.prepare(`SELECT json_extract(value,'$.bubbleId') bubble,
+    json_extract(value,'$.requestId') request, json_extract(value,'$.type') type,
+    json_extract(value,'$.createdAt') created, json_extract(value,'$.startedAtMs') started,
+    json_extract(value,'$.completedAtMs') completed, json_type(value,'$.toolFormerData') toolType,
+    json_type(value,'$.thinking') thinkingType,
+    json_extract(value,'$.modelInfo.modelName') model
+    FROM cursorDiskKV WHERE key>=? AND key<? AND json_valid(value)`);
+  const composers = headers.map(h => {
+    const composer = hash(`cursor-composer:${h.composerId}`);
+    const metadata = config.get(`composerData:${h.composerId}`);
+    const raw = metadata?.config;
+    const generation = metadata?.latestGeneration || metadata?.generation;
+    const prefix = `bubbleId:${h.composerId}:`;
+    // Dormant conversations still establish a parameter baseline for their
+    // next submission; only recently active headers need bubble projection.
+    const rows = (Number(h.lastUpdatedAt) >= now - RETENTION ? bubbles.all(prefix, `${prefix}\uffff`) : []).map(b => ({
+      key: hash(`cursor-bubble:${b.bubble}`),
+      requestKey: b.request ? hash(`cursor-turn:${account}:${b.request}`) : null,
+      type: b.type, at: b.type === 1 ? Date.parse(b.created) : Number(b.started) || Date.parse(b.created),
+      completedAt: b.completed == null ? null : Number(b.completed),
+      isTool: b.toolType != null && b.toolType !== 'null',
+      isThinking: b.thinkingType != null && b.thinkingType !== 'null',
+      model: b.model ? modelName(b.model) : null,
+    })).filter(b => {
+      if (!Number.isFinite(b.at) || b.at < now - RETENTION) return false;
+      if (b.at > now) { expires = Math.min(expires, b.at); return false; }
+      // A header or bubble can age out without a database write.
+      expires = Math.min(expires, b.at + RETENTION + 1, Number(h.lastUpdatedAt) + RETENTION + 1);
+      return true;
     });
-    db.exec('COMMIT');
-    return { account, composers, globalParameters };
-  } catch {
-    throw new Error('Cursor 参数采样暂不可用');
-  } finally { db.close(); }
+    return { composer, createdAt: Number(h.createdAt), parameters: raw ? selection(JSON.parse(raw)) : null, bubbles: rows,
+      status: ['generating','completed','aborted','error'].includes(metadata?.status) ? metadata.status : null,
+      generationKey: generation ? hash(`cursor-turn:${account}:${generation}`) : null };
+  });
+  return { frame: { account, composers, globalParameters }, expires };
+}
+
+// data_version is meaningful only across reads on the same connection. Hold
+// no read transaction between samples so Cursor can checkpoint its WAL.
+function createFrameReader(file = process.env.CURSOR_STATE_DB || path.join(process.env.APPDATA || '', 'Cursor/User/globalStorage/state.vscdb')) {
+  let db, identity, cached;
+  function close() {
+    cached = null;
+    db?.close();
+    db = null;
+  }
+  function read(now) {
+    try {
+      const stat = fs.statSync(file, { bigint: true });
+      const key = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+      if (!db || key !== identity) {
+        close();
+        db = new DatabaseSync(file, { readOnly: true });
+        db.exec('PRAGMA busy_timeout=100');
+        identity = key;
+      }
+      db.exec('BEGIN');
+      const version = db.prepare('PRAGMA data_version').get().data_version;
+      if (!cached || cached.version !== version || now < cached.at || now >= cached.expires) {
+        cached = { ...projectFrame(db, now), version, at: now };
+      }
+      db.exec('COMMIT');
+      return cached.frame;
+    } catch {
+      close();
+      throw new Error('Cursor 参数采样暂不可用');
+    }
+  }
+  return { read, close };
+}
+
+function readFrame(now, file) {
+  const reader = createFrameReader(file);
+  try { return reader.read(now); } finally { reader.close(); }
 }
 
 class ParameterObserver {
@@ -202,4 +240,4 @@ function enrichEvent(history, event) {
     : evidenceForEvent(history, event);
   return evidence && !event.fastKnown ? { ...event, ...evidence } : event;
 }
-module.exports = { ParameterObserver, selection, readFrame, evidenceForEvent, enrichEvent, MAX_GAP };
+module.exports = { ParameterObserver, selection, readFrame, createFrameReader, evidenceForEvent, enrichEvent, MAX_GAP };

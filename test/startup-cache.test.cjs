@@ -6,7 +6,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { localFirstRefresh } = require('../src/local-first-refresh.cjs');
-const { SnapshotCache } = require('../src/snapshot-cache.cjs');
+const { SnapshotCache, codexAccountIdentity, claudeDesktopIdentity, claudeCredentialsIdentity } = require('../src/snapshot-cache.cjs');
 const { CodexUsageScanner } = require('../src/codex.cjs');
 const { ClaudeCodeScanner } = require('../src/claude-code.cjs');
 const { DeepSeekScanner } = require('../src/deepseek.cjs');
@@ -80,6 +80,107 @@ test('account changes during a request invalidate displayed account data and rej
     publish: () => {}, save: data => saved.push(data.fetchedAt), invalidate: () => invalidated++ }), /账号已切换/);
   assert.equal(invalidated, 1);
   assert.deepEqual(saved, [1]);
+});
+
+test('localFirstRefresh retries once after an account change instead of leaving the view empty, and bounds repeated churn', async () => {
+  let account = 'a', invalidated = 0, remoteCalls = 0;
+  const saved = [];
+  const recovered = await localFirstRefresh({
+    context: () => account,
+    load: () => null,
+    local: async () => ({ fetchedAt: 1, account }),
+    remote: async () => {
+      remoteCalls++;
+      if (remoteCalls === 1) { account = 'b'; return { fetchedAt: 2, account: 'a' }; }
+      return { fetchedAt: 3, account };
+    },
+    publish: () => {},
+    save: (data, ctx) => saved.push([data.fetchedAt, ctx]),
+    invalidate: () => invalidated++,
+    retryOnAccountChange: 1,
+    retryDelayMs: 0,
+  });
+  assert.equal(recovered.fetchedAt, 3);
+  assert.equal(recovered.account, 'b');
+  assert.equal(invalidated, 1);
+  assert.deepEqual(saved, [[1, 'a'], [1, 'b'], [3, 'b']]);
+
+  let seq = 0, churnInvalidated = 0;
+  await assert.rejects(localFirstRefresh({
+    context: () => `acct-${seq}`,
+    load: () => null,
+    local: async () => { seq++; return { fetchedAt: seq }; },
+    remote: async () => ({ fetchedAt: 99 }),
+    publish: () => {},
+    save: () => {},
+    invalidate: () => churnInvalidated++,
+    retryOnAccountChange: 1,
+    retryDelayMs: 0,
+  }), /账号已切换/);
+  assert.equal(churnInvalidated, 2);
+});
+
+test('stable account identities ignore token rotation and UI state writes while isolating real account switches', t => {
+  const dir = fixture(t);
+  const jwt = payload => `eyJhbGciOiJub25lIn0.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.sig`;
+
+  const codexFile = path.join(dir, 'auth.json');
+  assert.equal(codexAccountIdentity(codexFile), 'missing');
+  fs.writeFileSync(codexFile, JSON.stringify({
+    auth_mode: 'chatgpt',
+    last_refresh: '2026-11-20T00:00:00Z',
+    tokens: { account_id: 'acct-1', login_owner_id: 'owner-1', access_token: jwt({ sub: 'u1', exp: 1 }), id_token: jwt({ sub: 'u1' }) },
+  }));
+  const codexA1 = codexAccountIdentity(codexFile);
+  fs.writeFileSync(codexFile, JSON.stringify({
+    auth_mode: 'chatgpt',
+    last_refresh: '2026-11-21T00:00:00Z',
+    tokens: { account_id: 'acct-1', login_owner_id: 'owner-1', access_token: jwt({ sub: 'u1', exp: 2 }), id_token: jwt({ sub: 'u1', jti: 'new' }) },
+  }));
+  assert.equal(codexAccountIdentity(codexFile), codexA1);
+  fs.writeFileSync(codexFile, JSON.stringify({
+    auth_mode: 'chatgpt',
+    last_refresh: '2026-11-21T00:00:00Z',
+    tokens: { account_id: 'acct-2', login_owner_id: 'owner-1', access_token: jwt({ sub: 'u1', exp: 2 }) },
+  }));
+  assert.notEqual(codexAccountIdentity(codexFile), codexA1);
+
+  const claudeConfig = path.join(dir, 'config.json');
+  const claudeUsage = path.join(dir, 'plan-usage-history.json');
+  fs.writeFileSync(claudeUsage, JSON.stringify({ samples: [{ t: 1000, org: 'org-1', u: { fh: 10 } }] }));
+  fs.writeFileSync(claudeConfig, JSON.stringify({
+    lastKnownAccountUuid: 'uuid-1',
+    'oauth:tokenCacheV2': 'token-v1',
+    bootFrameLayout: { width: 1000 },
+    planUsageLastTrayOpenAt: 1,
+  }));
+  const claudeA1 = claudeDesktopIdentity(claudeConfig, claudeUsage);
+  fs.writeFileSync(claudeConfig, JSON.stringify({
+    lastKnownAccountUuid: 'uuid-1',
+    'oauth:tokenCacheV2': 'token-v2',
+    bootFrameLayout: { width: 1200 },
+    planUsageLastTrayOpenAt: 2,
+  }));
+  assert.equal(claudeDesktopIdentity(claudeConfig, claudeUsage), claudeA1);
+  fs.writeFileSync(claudeConfig, JSON.stringify({ lastKnownAccountUuid: 'uuid-1', bootFrameLayout: { width: 1200 } }));
+  assert.notEqual(claudeDesktopIdentity(claudeConfig, claudeUsage), claudeA1);
+  fs.writeFileSync(claudeConfig, JSON.stringify({ lastKnownAccountUuid: 'uuid-2', 'oauth:tokenCacheV2': 'token-v2' }));
+  assert.notEqual(claudeDesktopIdentity(claudeConfig, claudeUsage), claudeA1);
+  fs.writeFileSync(claudeConfig, JSON.stringify({ lastKnownAccountUuid: 'uuid-1', 'oauth:tokenCacheV2': 'token-v2' }));
+  fs.writeFileSync(claudeUsage, JSON.stringify({ samples: [{ t: 1000, org: 'org-1', u: { fh: 10 } }, { t: 2000, org: 'org-2', u: { fh: 5 } }] }));
+  assert.notEqual(claudeDesktopIdentity(claudeConfig, claudeUsage), claudeA1);
+
+  const claudeCreds = path.join(dir, '.credentials.json');
+  fs.writeFileSync(claudeCreds, JSON.stringify({ claudeAiOauth: { accessToken: jwt({ sub: 'claude-u1', exp: 1 }), expiresAt: 1000 } }));
+  const credA1 = claudeCredentialsIdentity(claudeCreds);
+  fs.writeFileSync(claudeCreds, JSON.stringify({ claudeAiOauth: { accessToken: jwt({ sub: 'claude-u1', exp: 2 }), expiresAt: 2000 } }));
+  assert.equal(claudeCredentialsIdentity(claudeCreds), credA1);
+  fs.writeFileSync(claudeCreds, JSON.stringify({ claudeAiOauth: { accessToken: jwt({ sub: 'claude-u2', exp: 2 }), expiresAt: 2000 } }));
+  assert.notEqual(claudeCredentialsIdentity(claudeCreds), credA1);
+  fs.writeFileSync(claudeCreds, JSON.stringify({ claudeAiOauth: { accessToken: 'opaque-1' } }));
+  const opaque1 = claudeCredentialsIdentity(claudeCreds);
+  fs.writeFileSync(claudeCreds, JSON.stringify({ claudeAiOauth: { accessToken: 'opaque-2' } }));
+  assert.notEqual(claudeCredentialsIdentity(claudeCreds), opaque1);
 });
 
 test('disk snapshot replay retains sample times, excludes credentials/dialogue and rejects other accounts', t => {
@@ -261,6 +362,8 @@ test('all local snapshot builders run without fetch and survive process restart 
   const dir = fixture(t);
   const script = `
     const fs=require('node:fs'),path=require('node:path'),os=require('node:os');
+    // Keep the local 30-day aggregation fixture independent of the wall clock.
+    Date.now=()=>Date.parse('2026-10-16T01:00:00Z');
     const root=process.argv[1]; os.homedir=()=>root;
     process.env.APPDATA=path.join(root,'AppData/Roaming'); process.env.CODEX_HOME=path.join(root,'.codex');
     process.env.WIDGET_SYSTEM_APPDATA=process.env.APPDATA; process.env.LOCALAPPDATA=path.join(root,'AppData/Local');

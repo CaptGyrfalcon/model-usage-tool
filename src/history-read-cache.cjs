@@ -27,9 +27,12 @@ class HistoryReadCache {
         return `OLD.${quoted} IS NOT NEW.${quoted}`;
       }).join(" OR ");
       for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
+        const upgradeEventTrigger = table === "usage_events" && operation === "UPDATE";
+        if (upgradeEventTrigger) db.exec("DROP TRIGGER IF EXISTS widget_revision_v1_usage_events_UPDATE");
+        const version = upgradeEventTrigger ? 2 : 1;
         const row = operation === "DELETE" ? "OLD" : "NEW";
         const sourceSql = source ? `${row}.${source}` : table === "codex_quota_observations" ? "'codex'" : "'*'";
-        db.exec(`CREATE TRIGGER IF NOT EXISTS widget_revision_v1_${table}_${operation}
+        db.exec(`CREATE TRIGGER IF NOT EXISTS widget_revision_v${version}_${table}_${operation}
           AFTER ${operation} ON ${table}
           ${operation === "UPDATE" ? `WHEN ${changed}` : ""}
           BEGIN

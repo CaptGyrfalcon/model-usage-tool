@@ -244,7 +244,15 @@
     return LAYER_TONES[id] || LAYER_TONES["cursor-models"];
   }
 
+  function dualWindowLevels(week, short) {
+    const total = week ?? short ?? 0;
+    // Apply the Codex dial's visual share without inferring a capacity ratio.
+    const immediate = week == null || short == null ? null : Math.min(week, short * 0.30);
+    return { total, immediate };
+  }
+
   function remainingCentsOf(pool, percent) {
+    if (!pool.windowed && Number.isFinite(pool.remainingCents)) return Math.max(0, pool.remainingCents);
     const capacity = Number(pool?.capacityCents);
     const ratio = clamp(percent) / 100;
     if (Number.isFinite(capacity) && capacity > 0) return ratio * capacity;
@@ -253,7 +261,7 @@
 
   function combinedTank(pools) {
     const listed = (Array.isArray(pools) ? pools : []).filter(pool => pool && pool.capacityBasis !== "subscription-credit"
-      && !(["devin", "kimi"].includes(pool.source) && !capacityOf(pool)));
+      && !(["devin", "kimi", "zcode", "antigravity"].includes(pool.source) && !capacityOf(pool)));
     const layers = [];
     const pushLayer = (id, name, tone, cents) => {
       layers.push({
@@ -367,6 +375,7 @@
     codexPool,
     combinedTank,
     damageParts,
+    dualWindowLevels,
     layerTone,
     normalizeTankShape,
     refreshEffectDuration,

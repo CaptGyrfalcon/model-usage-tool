@@ -1,5 +1,9 @@
+const antigravityPricing = require('./antigravity-pricing.cjs');
+const zcodePricing = require('./zcode-pricing.cjs');
 const DAY_MS = 86_400_000;
 const codexAccounting = require("./codex-accounting.cjs");
+const openaiApi = require("./openai-api-pricing.cjs");
+const { deepseekPeriod, USD_PRICES: DEEPSEEK_USD_PRICES } = require("./deepseek-estimate.cjs");
 const { billingUsdPricing } = require("./deepseek-usd.cjs");
 const { KIMI_PRICING_URL, KIMI_CN_PRICING_URL, KIMI_MODELS_URL, KIMI_CACHE_URL, KIMI_PRICING_VERSION,
   kimiModels, mergeKimiModels, fetchKimiPricing, priceKimiEvent } = require('./kimi-pricing.cjs');
@@ -210,19 +214,23 @@ function mergeFallbackCatalog(snapshot, now = Date.now()) {
       ...Object.fromEntries(Object.entries(base.models || {}).filter(([name]) => name.startsWith("gpt-"))),
       ...(base.modelsBySource?.claude || {}), ...(base.modelsBySource?.devin || {}) },
     kimi: mergeKimiModels(base.modelsBySource?.kimi),
+    zcode: { ...zcodePricing.models(), ...(base.modelsBySource?.zcode || {}) },
+    antigravity: antigravityPricing.mergeModels(base.modelsBySource?.antigravity, FALLBACK_CLAUDE_MODELS, now),
   };
   base.kimiPricingVersion = KIMI_PRICING_VERSION;
-  base.sourceUrls = [...new Set([...(base.sourceUrls || []), KIMI_PRICING_URL, KIMI_CN_PRICING_URL, KIMI_MODELS_URL, KIMI_CACHE_URL])];
+  base.antigravityPricingVersion = antigravityPricing.VERSION;
+  base.sourceUrls = [...new Set([...(base.sourceUrls || []), KIMI_PRICING_URL, KIMI_CN_PRICING_URL, KIMI_MODELS_URL, KIMI_CACHE_URL, zcodePricing.URL, antigravityPricing.URL])];
   return base;
 }
 
 function catalogModel(snapshot, source, key) {
-  if (source === "kimi") return snapshot?.modelsBySource?.kimi?.[key] || null;
+  if (["kimi", "zcode", "antigravity"].includes(source)) return snapshot?.modelsBySource?.[source]?.[key] || null;
   return snapshot?.modelsBySource?.[source]?.[key] || snapshot?.models?.[key] || null;
 }
 
 function fallbackModel(source, key) {
-  if (source === "kimi") return null;
+  if (source === "antigravity") return antigravityPricing.models(FALLBACK_CLAUDE_MODELS)[key] || null;
+  if (["kimi", "zcode", "antigravity"].includes(source)) return null;
   if (source === "devin") return FALLBACK_DEVIN_MODELS[key] || null;
   if (source === "claude") return FALLBACK_CLAUDE_MODELS[key] || null;
   if (source === "codex") return FALLBACK_CODEX_MODELS[key] || FALLBACK_MODELS[key] || null;
@@ -240,9 +248,12 @@ function builtInSnapshot(now = Date.now()) {
       claude: clone(FALLBACK_CLAUDE_MODELS),
       devin: clone(FALLBACK_DEVIN_MODELS),
       kimi: kimiModels(),
+      zcode: zcodePricing.models(),
+      antigravity: antigravityPricing.models(FALLBACK_CLAUDE_MODELS, now),
     },
     kimiPricingVersion: KIMI_PRICING_VERSION,
-    sourceUrls: [OPENAI_PRICING_URL.replace(/\.md$/, ""), CURSOR_PRICING_URL.replace(/\.md$/, ""), ANTHROPIC_PRICING_URL, DEVIN_PRICING_URL.replace(/\.md$/, ""), KIMI_PRICING_URL, KIMI_MODELS_URL, KIMI_CACHE_URL],
+    antigravityPricingVersion: antigravityPricing.VERSION,
+    sourceUrls: [OPENAI_PRICING_URL.replace(/\.md$/, ""), CURSOR_PRICING_URL.replace(/\.md$/, ""), ANTHROPIC_PRICING_URL, DEVIN_PRICING_URL.replace(/\.md$/, ""), KIMI_PRICING_URL, KIMI_MODELS_URL, KIMI_CACHE_URL, zcodePricing.URL, antigravityPricing.URL],
     note: "内置的最近一次官方价目表；联网更新失败时使用。",
   };
 }
@@ -258,6 +269,9 @@ function tableCells(line) {
 }
 
 function parseOpenAiPricing(text, baseModels = FALLBACK_MODELS) {
+  if (/^### Standard pricing data\s*$/im.test(text)) {
+    return { ...clone(baseModels), ...openaiApi.parse(text) };
+  }
   const models = clone(baseModels);
   text = String(text).replace(/<\/(?:td|th)>/gi, " | ").replace(/<\/tr>/gi, "\n")
     .replace(/<[^>]+>/g, "").replaceAll("&nbsp;", " ");
@@ -374,7 +388,7 @@ async function refreshPricing(history, { force = false, now = Date.now(), cached
   }
   // Add the verified catalog as a NEW snapshot, including during cached startup.
   // Old snapshots remain unchanged, and only previously unpriced calls fill in.
-  if (latest && (!latest.modelsBySource?.kimi || latest.kimiPricingVersion !== KIMI_PRICING_VERSION)) {
+  if (latest && (!latest.modelsBySource?.antigravity || latest.antigravityPricingVersion !== antigravityPricing.VERSION || !latest.modelsBySource?.zcode || !latest.modelsBySource?.kimi || latest.kimiPricingVersion !== KIMI_PRICING_VERSION)) {
     latest = { ...mergeFallbackCatalog(latest, now), fetchedAt: now };
     latest.id = history.savePricingSnapshot(latest);
   }
@@ -385,12 +399,14 @@ async function refreshPricing(history, { force = false, now = Date.now(), cached
     return { snapshot: mergeFallbackCatalog(latest || builtInSnapshot(now)), updated: false, nextCheckAt: attempt.updatedAt + DAY_MS };
   }
   history.saveCache("pricing-last-attempt", { at: now, force: Boolean(force) });
-  const results = await Promise.allSettled([fetchText(OPENAI_PRICING_URL), fetchText(CURSOR_PRICING_URL), fetchText(DEVIN_PRICING_URL), fetchKimiPricing(fetchText)]);
+  const results = await Promise.allSettled([fetchText(OPENAI_PRICING_URL), fetchText(CURSOR_PRICING_URL), fetchText(DEVIN_PRICING_URL), fetchKimiPricing(fetchText), fetchText(zcodePricing.URL).then(zcodePricing.parse), fetchText(antigravityPricing.URL).then(t => antigravityPricing.parse(t, now))]);
   const previous = mergeFallbackCatalog(latest);
   let codexModels = clone(previous.modelsBySource.codex);
   let cursorModels = clone(previous.modelsBySource.cursor);
   let devinModels = clone(previous.modelsBySource.devin);
   let kimiCatalog = clone(previous.modelsBySource.kimi);
+  let zcodeCatalog = clone(previous.modelsBySource.zcode);
+  let antigravityCatalog = clone(previous.modelsBySource.antigravity);
   let kimiUpdated = false;
   const errors = [];
   for (const [index, parser, label] of [[0, parseOpenAiPricing, "OpenAI"], [1, parseCursorPricing, "Cursor"]]) {
@@ -412,15 +428,24 @@ async function refreshPricing(history, { force = false, now = Date.now(), cached
     kimiUpdated = true;
     if (results[3].value.warnings.length) errors.push(results[3].value.warnings.join('；'));
   } catch { errors.push('Kimi 官方原价更新失败，保留已有原价'); }
+  try {
+    if (results[4].status === "rejected") throw results[4].reason;
+    zcodeCatalog = { ...zcodeCatalog, ...results[4].value };
+  } catch { errors.push("ZCode 官方原价更新失败，保留已有原价"); }
+  try {
+    if (results[5].status === 'rejected') throw results[5].reason;
+    antigravityCatalog = { ...antigravityCatalog, ...results[5].value };
+  } catch { errors.push('Antigravity Google 官方原价更新失败，保留已有原价'); }
   const snapshot = {
     fetchedAt: now,
-    status: errors.length ? (errors.length === 4 && !kimiUpdated ? "built-in" : "remote-partial") : "remote",
+    status: errors.length ? (errors.length === 6 && !kimiUpdated ? "built-in" : "remote-partial") : "remote",
     models: { ...cursorModels, ...codexModels },
     modelsBySource: { codex: codexModels, cursor: cursorModels, claude: clone(previous.modelsBySource.claude),
-      devin: { ...devinModels, ...codexModels, ...clone(previous.modelsBySource.claude) }, kimi: kimiCatalog },
+      devin: { ...devinModels, ...codexModels, ...clone(previous.modelsBySource.claude) }, kimi: kimiCatalog, zcode: zcodeCatalog, antigravity: antigravityCatalog },
     kimiPricingVersion: KIMI_PRICING_VERSION,
+    antigravityPricingVersion: antigravityPricing.VERSION,
     sourceUrls: previous.sourceUrls,
-    note: errors.length ? errors.join("；") : "已从 OpenAI、Cursor、Devin 与 Kimi 官方文档更新。",
+    note: errors.length ? errors.join("；") : "已从 OpenAI、Cursor、Devin、Kimi、Z.ai 与 Google 官方文档更新。",
   };
   if (snapshot.status !== "built-in" || !latest) snapshot.id = history.savePricingSnapshot(snapshot);
   else snapshot.id = latest?.id || history.savePricingSnapshot(snapshot);
@@ -484,7 +509,7 @@ function multiplyComponents(parts, multiplier) {
 
 function codexFastCreditMultiplier(event) {
   if (String(event?.source || "").toLowerCase() !== "codex") return 1;
-  const key = modelKey(event?.model);
+  const key = modelKey(codexAccounting.modelForEvent(event.model, event.timestamp));
   if (codexAccounting.RATES[key]) return codexAccounting.fastMultiplier(key);
   if (/^gpt-5\.4(?:-|$)/.test(key)) return 2;
   if (/^gpt-6(?:-|$)/.test(key) || /^gpt-5\.(?:5|6)(?:-|$)/.test(key)) return 2.5;
@@ -506,13 +531,16 @@ function scaleComponents(parts, total) {
 
 function priceEvent(event, snapshot, { authoritativeTotalCents = null, authoritativeSource = "model-total", fallbackSnapshot = null } = {}) {
   const source = String(event.source || "").toLowerCase();
+  if (source === 'antigravity') event = antigravityPricing.normalizeGeminiEvent(event);
   if (source === 'kimi') return priceKimiEvent(event, snapshot, fallbackSnapshot);
   if (source === "deepseek") {
     const billing = billingUsdPricing(event);
     if (billing) return billing;
   }
-  const key = source === "claude" || (source === "devin" && /^claude-/i.test(event.model))
+  const key = source === 'antigravity' ? antigravityPricing.modelKey(event.model, snapshot?.modelsBySource?.antigravity || FALLBACK_CLAUDE_MODELS)
+    : source === "zcode" ? String(event.model || "unknown").toLowerCase() : source === "claude" || (source === "devin" && /^claude-/i.test(event.model))
     ? claudeModelKey(event.model, { ...FALLBACK_CLAUDE_MODELS, ...(snapshot?.modelsBySource?.claude || {}) })
+    : source === "codex" ? modelKey(codexAccounting.modelForEvent(event.model, event.timestamp))
     : modelKey(source === "devin" ? String(event.model).replace(/-(ultra|max|xhigh|high|medium|low|minimal|none)$/, "") : event.model);
   // User-selected accounting assumption, not an official published rate.
   // Token updates are retained; a separate, stable completed-turn event carries the fee.
@@ -528,9 +556,10 @@ function priceEvent(event, snapshot, { authoritativeTotalCents = null, authorita
     };
   }
   // Without a matched bill, Harness Token usage does not identify actual fees.
-  const model = source === "deepseek" ? null : (source === "codex" ? codexAccounting.model(key) : null) || catalogModel(snapshot, source, key)
+  let model = source === "deepseek" ? null : (source === "codex" ? codexAccounting.model(key) : null) || catalogModel(snapshot, source, key)
     || catalogModel(fallbackSnapshot, source, key)
     || fallbackModel(source, key);
+  if (source === "antigravity" && model?.provider === "anthropic" && event.cacheWrite > 0) model = null; // TTL not recorded; do not guess a write tariff.
   if (!model?.standard) {
     const authoritative = authoritativeTotalCents == null ? null : Number(authoritativeTotalCents);
     if (source === "cursor" && Number.isFinite(authoritative) && authoritative >= 0) {
@@ -571,9 +600,10 @@ function priceEvent(event, snapshot, { authoritativeTotalCents = null, authorita
   const rawInput = (Number(event.input) || 0) + (Number(event.cacheRead) || 0) + (Number(event.cacheWrite) || 0);
   const isCodex = String(event.source || "").toLowerCase() === "codex";
   const skipLongContext = isCodex && /^gpt-6(?:-|$)/.test(key);
-  const context = !skipLongContext && rawInput > 272_000 ? "long" : "short";
+  const context = !skipLongContext && rawInput > (source === "antigravity" ? model.contextThreshold || 272_000 : 272_000) ? "long" : "short";
   const knownFast = event.fastKnown !== false;
-  const standard = components(event, model.standard[context] || model.standard.short);
+  const standard = components(event, source === 'antigravity'
+    ? antigravityPricing.rateAt(model, context, event.timestamp) : model.standard[context] || model.standard.short);
   const creditMultiplier = codexFastCreditMultiplier(event);
   const creditFast = multiplyComponents(standard, creditMultiplier);
   const apiFast = model.fast ? components(event, model.fast[context] || model.fast.short) : standard;
@@ -601,16 +631,120 @@ function priceEvent(event, snapshot, { authoritativeTotalCents = null, authorita
     equivalentCostCents: totalCost(selected),
     equivalentCostLowCents: totalCost(low),
     equivalentCostHighCents: totalCost(high),
-    quotaEquivalentCostCents: ["devin", "kimi"].includes(source) ? null : quotaSelected,
-    quotaEquivalentCostLowCents: ["devin", "kimi"].includes(source) ? null : quotaLow,
-    quotaEquivalentCostHighCents: ["devin", "kimi"].includes(source) ? null : quotaHigh,
+    quotaEquivalentCostCents: ["devin", "kimi", "zcode", "antigravity"].includes(source) ? null : quotaSelected,
+    quotaEquivalentCostLowCents: ["devin", "kimi", "zcode", "antigravity"].includes(source) ? null : quotaLow,
+    quotaEquivalentCostHighCents: ["devin", "kimi", "zcode", "antigravity"].includes(source) ? null : quotaHigh,
     pricingSnapshotId: snapshot?.id || null,
     pricingStatus: Number.isFinite(authoritative)
       ? "api-total-allocated"
       : isCodex
-        ? `${key === "gpt-6.1-sol" ? codexAccounting.GPT61_VERSION : codexAccounting.model(key) ? codexAccounting.VERSION : "official-standard-rate-credit-multiplier"}${knownFast ? "" : "-tier-unknown"}`
+        ? `${codexAccounting.pricingVersion(key)}${knownFast ? "" : "-tier-unknown"}`
         : knownFast ? "official-rate" : "official-rate-tier-unknown",
   };
+}
+
+function officialOpenAiModels(snapshot) {
+  const verified = Object.entries(snapshot?.modelsBySource?.codex || {}).filter(([, model]) => model.apiRateVerified);
+  return { ...openaiApi.models, ...Object.fromEntries(verified) };
+}
+
+// Cursor's official model pages publish these API list rates separately from subscription charges.
+// GPT-5.4 and GPT-5.5 use the same 272k threshold as the OpenAI model API.
+const officialCursorOlderModels = {
+  "gpt-5.4": openaiApi.models["gpt-5.4"],
+  "gpt-5.5": openaiApi.models["gpt-5.5"],
+  "gpt-5.3-codex": { provider: "openai", standard: openaiApi.models["gpt-5.3-codex"].standard },
+  "glm-5.2": { provider: "zai", standard: tier({ input: 1.4, output: 4.4, cacheRead: .26, cacheWrite: null }) },
+  "deepseek-v4-pro": { provider: "deepseek", standard: tier(DEEPSEEK_USD_PRICES["deepseek-v4-pro"]) },
+};
+
+function officialApiCatalog(snapshot) {
+  const codex = officialOpenAiModels(snapshot);
+  const bySource = snapshot.modelsBySource || {};
+  const withoutWriteEstimate = (model) => ({ ...model, standard: { short: { ...model.standard.short, cacheWrite: null } } });
+  const claude = { ...bySource.claude, "claude-sonnet-5-5": officialSonnet55 };
+  return { ...snapshot, note: "官方 API 价格（美元 / 百万 Token）", modelsBySource: {
+    ...bySource, codex, claude, cursor: { ...officialCursorOlderModels, ...bySource.cursor },
+    devin: { ...codex, ...claude, ...(bySource.devin?.["swe-2"] ? { "swe-2": withoutWriteEstimate(bySource.devin["swe-2"]) } : {}) },
+    zcode: Object.fromEntries(Object.entries(bySource.zcode || {}).map(([key, model]) => [key, withoutWriteEstimate(model)])),
+  } };
+}
+
+const officialSonnet55 = { provider: "anthropic", standard: tier(anthropicRate(2, 10, .1)) };
+
+function officialApiPrice(event, snapshot, fallback) {
+  const source = event.source;
+  const status = event.fastKnown === false ? "official-api-standard" : "official-api";
+  if (source === "cursor" && event.pricingStatus === "api-total-unallocated"
+    && Number.isFinite(event.equivalentCostCents) && event.equivalentCostCents >= 0) {
+    return { equivalentCostCents: event.equivalentCostCents, pricingStatus: "api-total-unallocated" };
+  }
+  if (source === "deepseek") {
+    if (event.billingKind !== "estimated" || event.billingBasis?.period === "unknown-holiday") return null;
+    const priced = billingUsdPricing(event);
+    return priced ? { equivalentCostCents: priced.equivalentCostCents, pricingStatus: "official-api-fx" } : null;
+  }
+  if (source === "kimi") {
+    const priced = priceKimiEvent(event, snapshot, fallback);
+    if (priced.equivalentCostCents == null) return null;
+    const { equivalentCostCents, inputCostCents, outputCostCents, cacheReadCostCents, cacheWriteCostCents, cacheCostCents } = priced;
+    return { equivalentCostCents, inputCostCents, outputCostCents, cacheReadCostCents, cacheWriteCostCents, cacheCostCents, pricingStatus: status };
+  }
+  const catalog = snapshot?.modelsBySource?.[source] || {};
+  const defaultCatalog = fallback?.modelsBySource?.[source] || {};
+  const modelId = String(event.model || "").toLowerCase();
+  const raw = source === "antigravity" ? modelId : modelId.replace(/^cursor-/, "").replace(/-fast$/, "");
+  if (source === "cursor" && raw.replace(/\s+/g, "-") === "deepseek-v4-pro") {
+    const period = deepseekPeriod(event.timestamp);
+    const base = DEEPSEEK_USD_PRICES["deepseek-v4-pro"];
+    if (!base || !period || period === "unknown-holiday") return null;
+    const multiplier = period === "peak" ? 2 : 1;
+    const input = Number(event.input) || 0;
+    const read = Number(event.cacheRead) || 0;
+    const write = Number(event.cacheWrite) || 0;
+    const output = Number(event.output) || 0;
+    const inputCostCents = input * base.input * multiplier / 10_000;
+    const outputCostCents = output * base.output * multiplier / 10_000;
+    const cacheReadCostCents = read * base.cacheRead * multiplier / 10_000;
+    const cacheWriteCostCents = write * base.cacheWrite * multiplier / 10_000;
+    const cacheCostCents = cacheReadCostCents + cacheWriteCostCents;
+    return { inputCostCents, outputCostCents, cacheReadCostCents, cacheWriteCostCents, cacheCostCents,
+      equivalentCostCents: inputCostCents + outputCostCents + cacheCostCents, pricingStatus: status };
+  }
+  const key = source === "antigravity" ? antigravityPricing.modelKey(raw, Object.keys(catalog).length ? catalog : defaultCatalog)
+    : source === "zcode" ? raw
+      : source === "claude" || raw.startsWith("claude-") ? claudeModelKey(raw, { ...defaultCatalog, ...catalog }) : modelKey(raw);
+  const pricingKey = source === "codex" && key === "codex-auto-review" ? "gpt-6-luna"
+    : source === "codex" && key === "gpt-5.3-codex-spark" ? "gpt-5.3-codex"
+    : key;
+  const openai = source === "codex" || (source === "devin" && pricingKey.startsWith("gpt-"));
+  const openaiModel = snapshot?.modelsBySource?.codex?.[pricingKey];
+  const model = openai ? (openaiModel?.apiRateVerified ? openaiModel : openaiApi.models[pricingKey])
+    : pricingKey === "claude-sonnet-5-5" && (source === "claude" || source === "devin") ? officialSonnet55
+    : catalog[raw] || catalog[pricingKey] || defaultCatalog[raw] || defaultCatalog[pricingKey] || (source === "cursor" ? officialCursorOlderModels[pricingKey] : null);
+  const tier = event.fast && event.fastKnown !== false && source !== "antigravity" ? model?.fast : model?.standard;
+  if (!tier || /^(?:ultrafast|batch|flex)$/.test(event.serviceTier || "")) return null;
+  const input = Number(event.input) || 0;
+  const read = Number(event.cacheRead) || 0;
+  const write = Number(event.cacheWrite) || 0;
+  const output = Number(event.output) || 0;
+  const context = input + read + write > (model.contextThreshold || 272_000) ? "long" : "short";
+  const rate = source === "antigravity" ? antigravityPricing.rateAt(model, context, event.timestamp)
+    : context === "long" && Object.hasOwn(tier, "long") ? tier.long : tier.short;
+  // Preserve unknown cache tariffs and retention rather than substitute a different unit price.
+  // Codex uses OpenAI's 30m cache write tier; Devin publishes a single 5-minute-equivalent cache write rate for Claude models.
+  if (!rate || (write > 0 && ((openai && source !== "codex") || source === "zcode" || pricingKey === "swe-2"
+    || (model.provider === "anthropic" && source !== "devin" && (source === "antigravity" || event.cacheWrite1h == null))))) return null;
+  if (!(Number.isFinite(rate.input) && rate.input >= 0 && Number.isFinite(rate.output) && rate.output >= 0)) return null;
+  const longWrite = Math.min(write, Number(event.cacheWrite1h) || 0);
+  const units = [[input, rate.input], [output, rate.output], [read, rate.cacheRead],
+    [write - longWrite, rate.cacheWrite], [longWrite, rate.cacheWrite1h]];
+  if (units.some(([count, price]) => count > 0 && !(Number.isFinite(price) && price >= 0))) return null;
+  const [inputCostCents, outputCostCents, cacheReadCostCents, baseWrite, extraWrite] = units.map(([count, price]) => count * (price ?? 0) / 10_000);
+  const cacheWriteCostCents = baseWrite + extraWrite;
+  const cacheCostCents = cacheReadCostCents + cacheWriteCostCents;
+  return { inputCostCents, outputCostCents, cacheReadCostCents, cacheWriteCostCents, cacheCostCents,
+    equivalentCostCents: inputCostCents + outputCostCents + cacheCostCents, pricingStatus: status };
 }
 
 module.exports = {
@@ -630,4 +764,6 @@ module.exports = {
   catalogModel,
   codexFastCreditMultiplier,
   priceEvent,
+  officialApiPrice,
+  officialApiCatalog,
 };

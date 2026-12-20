@@ -30,7 +30,37 @@ try {
   history.readEvents = (...args) => { const rows = read(...args); decodedReads++; decodedRows += rows.length; return rows; };
   let run;
   let importCpuMs = 0;
-  if (scenario === 'range') {
+  if (scenario === 'dashboard') {
+    // Inject the synthetic history before lib captures getHistory. Exercise the
+    // same public entry point on both revisions without opening a user profile.
+    require(path.join(source, 'history.cjs')).getHistory = () => history;
+    const { getModelUsage } = require(path.join(source, 'lib.cjs'));
+    const now = Date.UTC(2026, 11, 12, 6), started = process.cpuUsage();
+    history.db.exec(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<199500)
+      INSERT INTO usage_events(source,event_key,timestamp,model,input_tokens,output_tokens,fast,api_price)
+      SELECT CASE WHEN x%5=0 THEN 'cursor' ELSE 'codex' END, 'synthetic:'||x,
+        ${now}-(199500-x)*34560, 'synthetic-'||(x%4), x%1000, 20, x%3=0,
+        CASE WHEN x%23=0 THEN '{}' ELSE '{"equivalentCostCents":0.125,"inputCostCents":0.125}' END FROM n`);
+    importCpuMs = cpuMs(process.cpuUsage(started));
+    run = () => {
+      const refresh = () => {
+        history.getApiEvents({ start: now - 30 * 86400000, end: now + 60000 });
+        return [getModelUsage('all', now), history.dailyTokenTotals(now - 365 * 86400000, now + 60000, { api: true })];
+      };
+      const cold = performance.now();
+      refresh();
+      const coldMs = performance.now() - cold, warm = performance.now();
+      for (let i = 0; i < 3; i++) refresh();
+      const warmMs = (performance.now() - warm) / 3, changing = performance.now();
+      let result;
+      for (let i = 1; i <= 3; i++) {
+        history.db.prepare("INSERT INTO usage_events(source,event_key,timestamp,model,api_price) VALUES ('codex',?,?, 'synthetic-0','{}')")
+          .run('append:' + i, now + i);
+        result = refresh();
+      }
+      return { coldMs, warmMs, appendMs: (performance.now() - changing) / 3, hash: digest(result) };
+    };
+  } else if (scenario === 'range') {
     importCpuMs = populate(100000);
     run = () => {
       const options = { start: 5999400000, end: Number.MAX_SAFE_INTEGER, copy: false };

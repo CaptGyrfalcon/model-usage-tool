@@ -1,23 +1,28 @@
+:root {
+  --font-sans: "DIN Next LT Pro", "Bahnschrift", "MiSans", sans-serif;
+  --font-mono: "Cascadia Mono Light", "Consolas", monospace;
+}
+
 * { box-sizing: border-box; }
 html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; color-scheme: dark; }
-body { font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif; -webkit-font-smoothing: antialiased; }
+body { font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
 #panel {
   display: block; width: 100%; height: 100%; padding: 3px 7px;
-  border: 1px solid rgba(214, 229, 255, 0.14); border-radius: 6px;
-  background: linear-gradient(180deg, rgba(22, 27, 36, 0.96), rgba(11, 14, 20, 0.98));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  color: #f0f4fa; cursor: pointer;
+  border: 1px solid #3D352E; border-radius: 0;
+  background: #151210;
+  color: #F6F1EB; cursor: pointer;
   transition: background 160ms ease, border-color 160ms ease;
 }
 #panel:hover {
-  background: linear-gradient(180deg, rgba(31, 38, 50, 0.98), rgba(17, 22, 30, 0.98));
-  border-color: rgba(110, 231, 183, 0.35);
+  background: #221D19;
+  border-color: #8A7F74;
 }
+#panel:focus-visible { outline: 1px solid #D9531E; outline-offset: -2px; }
 #rows { display: grid; grid-template-rows: repeat(3, 1fr); height: 100%; gap: 2px; }
 .row { display: flex; align-items: center; gap: 5px; min-height: 0; }
-.name { flex: 0 0 37px; text-align: left; font-size: 9px; font-weight: 560; line-height: 1; color: #b7c3d6; }
+.name { flex: 0 0 37px; text-align: left; font-size: 9px; font-weight: 500; line-height: 1; color: #D1C5B8; }
 .meters { display: flex; flex: 1; gap: 5px; height: 100%; min-width: 0; }
-.meter { position: relative; flex: 1; overflow: hidden; border-radius: 3px; background: rgba(214, 229, 255, 0.08); min-width: 0; }
+.meter { position: relative; flex: 1; overflow: hidden; border-radius: 0; background: #3D352E; min-width: 0; }
 .fill {
   position: absolute; inset: 0 auto 0 0; width: var(--value);
   background: linear-gradient(90deg, var(--dark), var(--color));
@@ -25,9 +30,10 @@ body { font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", 
 }
 .value {
   position: absolute; inset: 0; display: grid; place-items: center;
-  font-size: 9px; font-weight: 640; line-height: 1; font-variant-numeric: tabular-nums;
-  color: #ffffff; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 0 3px rgba(0, 0, 0, 0.8);
+  font-size: 9px; font-weight: 400; line-height: 1; font-variant-numeric: tabular-nums;
+  color: #ffffff;
+  font-family: var(--font-mono);
 }
-.unknown { background: repeating-linear-gradient(120deg, rgba(255, 255, 255, 0.05) 0 4px, rgba(255, 255, 255, 0.13) 4px 8px); }
-.stale .name { color: #f5c372; }
+.unknown { background: repeating-linear-gradient(120deg, #29231F 0 4px, #3D352E 4px 8px); }
+.stale .name { color: #CEA878; }
 @media (prefers-reduced-motion: reduce) { .fill { transition: none; } }

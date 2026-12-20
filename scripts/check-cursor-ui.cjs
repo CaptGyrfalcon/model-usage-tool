@@ -17,11 +17,11 @@ app.whenReady().then(async () => {
     const checks = {}, d = snapshot.data;
     overviewExpanded.add('cursor'); render();
     checks.weeklyCard = document.getElementById('cursorPool').innerText.includes('共享周额度');
-    checks.cumulative = document.getElementById('cursorPool').innerText.includes('所有已采集账号');
+    checks.cumulative = !!document.querySelector('#cursorPool [title*="所有已采集账号"]');
     checks.singleRing = document.querySelectorAll('#cursorPool .ov-window .ov-ring').length === 1;
-    checks.inferredEquivalentPool = quotaPools(d)[0].capacityBasis === 'equivalent-dollar';
-    checks.aggregateIncludesEquivalent = window.LiquidPool.combinedTank(usagePools(d)).layers.some(l=>l.id==='cursor-models');
-    checks.estimatedAmounts = document.getElementById('cursorPool').innerText.includes('反推周额度') && document.getElementById('cursorPool').innerText.includes('≈');
+    checks.officialQuota = quotaPools(d)[0].remaining === 100 - d.cursorModels.officialPercentUsed;
+    checks.aggregateExcludesEstimates = officialCombinedPools(usagePools(d)).length === 0;
+    checks.percentageOnly = document.querySelector('#cursorPool .ov-window').innerText.includes('82.67%') && !document.getElementById('cursorPool').innerText.includes('反推');
     settings.quotaLevelPool='cursor-weekly';settings.activeTab='levels';await loadQuotaTimeline();render();
     checks.weeklyHistory = quotaTimeline.pool==='cursor-weekly' && quotaTimeline.cycle.endAt-quotaTimeline.cycle.startAt===7*86400000;
     checks.explicitStart = quotaTimeline.cycle.reference.estimated===false;
@@ -52,7 +52,7 @@ app.whenReady().then(async () => {
   win.setSize(620, 960);
   checks.orb = await win.webContents.executeJavaScript(`(async()=>{await window.widget.toggleFullscreen(false);settings.orbMode=true;settings.orbPool='cursor-models';settings.orbDisplayMode='quota';render();return document.getElementById('orbPoolName').innerText.includes('共享周')})()`);
   win.setSize(1200, 560);
-  checks.pool = await win.webContents.executeJavaScript(`settings.orbDisplayMode='pool';settings.orbPoolCombined=false;render();document.querySelector('[data-usage-pool="cursor-models"]').innerText.includes('反推等效周额度')`);
+  checks.pool = await win.webContents.executeJavaScript(`settings.orbDisplayMode='pool';settings.orbPoolCombined=false;render();document.querySelector('[data-usage-pool="cursor-models"]').innerText.includes('82.67%')`);
   await new Promise(resolve => setTimeout(resolve, 500));
   checks.visiblePool = await win.webContents.executeJavaScript(`document.body.classList.contains('orb-pool-layout') && document.getElementById('orbPoolGallery').getBoundingClientRect().width>0`);
   fs.writeFileSync(path.join(output, 'weekly-pools.png'), (await win.webContents.capturePage()).toPNG());

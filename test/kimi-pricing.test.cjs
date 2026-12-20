@@ -21,14 +21,14 @@ test('Kimi K3 exact models use official USD components independently of Code quo
     assert.equal(p.cacheWriteCostCents, 0); assert.match(p.pricingStatus, /official-k3-api-equivalent/);
   }
   const rows = flattenPricingSnapshot(snapshot, { source: 'kimi' });
-  assert.equal(rows.length, 9); assert.ok(rows.every(r => r.context === 'default'));
+  assert.equal(rows.length, 10); assert.ok(rows.every(r => r.context === 'default'));
   assert.equal(rows.find(r => r.model === 'kimi-k3').cacheWrite1h, 6);
 });
 
 test('Kimi unknown aliases, speed, thinking route and nonzero unknown components stay unpriced', () => {
   const snapshot = builtInSnapshot();
   for (const patch of [
-    ...['kimi-for-coding', 'kimi-k2.8', 'k3.1-pro-fast', 'k3-fast', 'k3-high', 'k3-new', 'cursor-k3', 'agent-loop'].map(model => ({ model })),
+    ...['kimi-k2.8', 'k3.1-pro-fast', 'k3-fast', 'k3-high', 'k3-new', 'cursor-k3', 'agent-loop'].map(model => ({ model })),
     { effort: null }, { effort: 'off' }, { cacheWrite: 1 }, { fast: true },
   ]) {
     const p = priceEvent({ ...e, ...patch }, snapshot);
@@ -70,17 +70,25 @@ test('Kimi catalog migration creates a new snapshot, fills only unpriced history
   assert.equal(saved.equivalentCostCents, 510); assert.equal(saved.pricingSnapshotId, latest.id);
   assert.equal(saved.costCents, null); assert.equal(saved.quotaEquivalentCostCents, null);
   const receipt = getReceipt(h, { period: 'day', source: 'kimi', date: new Date(now).toLocaleDateString('en-CA') });
-  assert.equal(receipt.rows[0].costCents, 510); assert.match(receipt.costNote, /合计仅含已计价/);
+  assert.equal(receipt.rows[0].costCents, 510); assert.match(receipt.costNote, /仅汇总已计价请求/);
 });
 
 test('Kimi K3.1 and K2 catalog use separate official highspeed rates, not subscription multipliers', () => {
   const snapshot = builtInSnapshot();
   for (const [model, expected] of [['k3.1-pro', 340], ['k3.1-pro-highspeed', 640],
-    ['kimi-k2.7-code', 173], ['kimi-k2.7-code-highspeed', 346], ['kimi-for-coding-highspeed', 346], ['kimi-k2.6', 167]]) {
+    ['kimi-k2.7-code', 173], ['kimi-for-coding', 173], ['kimi-k2.7-code-highspeed', 346], ['kimi-for-coding-highspeed', 346], ['kimi-k2.6', 167]]) {
     const price = priceEvent({ ...e, model, fast: model.endsWith('-highspeed') }, snapshot);
     assert.equal(price.equivalentCostCents, expected, model); assert.equal(price.quotaEquivalentCostCents, null);
   }
-  assert.equal(priceEvent({ ...e, model: 'k3.1-pro', effort: null }, snapshot).equivalentCostCents, null);
+  for (const [model, fast, expected] of [['k3.1-pro', false, 340], ['k3.1-pro-highspeed', true, 640]]) {
+    const call = { ...e, model, fast };
+    const priced = priceEvent({ ...call, effort: null }, snapshot);
+    assert.equal(priced.equivalentCostCents, expected);
+    assert.equal(priced.pricingStatus, 'official-k31-api-equivalent');
+    for (const effort of ['off', 'none', 'disabled'])
+      assert.equal(priceEvent({ ...call, effort }, snapshot).equivalentCostCents, null);
+    assert.equal(priceEvent({ ...call, effort: null, cacheWrite: 1 }, snapshot).equivalentCostCents, null);
+  }
 });
 
 test('Kimi cache writes require evidence of TTL and use separate 5min / 1h rates', () => {

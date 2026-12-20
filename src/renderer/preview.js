@@ -1,10 +1,12 @@
 if (!window.widget && new URLSearchParams(location.search).has("preview")) {
+  const previewQuery = new URLSearchParams(location.search);
   const now = Date.now();
-  const makeSeries = (count, hourly) => Array.from({ length: count }, (_unused, index) => {
-    const input = (index % 5 + 1) * 180_000;
-    const cacheWrite = index % 3 === 0 ? (index % 2 + 1) * 90_000 : 0;
-    const cacheRead = (index % 4 + 1) * 420_000;
-    const output = (index % 3 + 1) * 75_000;
+  const makeSeries = (count, hourly, seed = 0) => Array.from({ length: count }, (_unused, index) => {
+    const step = index + seed;
+    const input = (step % 5 + 1) * 180_000;
+    const cacheWrite = step % 3 === 0 ? (step % 2 + 1) * 90_000 : 0;
+    const cacheRead = (step % 4 + 1) * 420_000;
+    const output = (step % 3 + 1) * 75_000;
     const inputCostCents = input / 1_000_000 * 400;
     const cacheWriteCostCents = cacheWrite / 1_000_000 * 500;
     const cacheReadCostCents = cacheRead / 1_000_000 * 40;
@@ -38,6 +40,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
       cacheCostCents: cacheWriteCostCents + cacheReadCostCents,
       outputCostCents,
       equivalentCostCents: inputCostCents + cacheWriteCostCents + cacheReadCostCents + outputCostCents,
+      pricedEquivalentCostCents: inputCostCents + cacheWriteCostCents + cacheReadCostCents + outputCostCents,
       count: index % 4 + 1,
       models: {
         "gpt-5.6-sol": slice(0.5),
@@ -52,6 +55,9 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
   });
   const trends = { day: makeSeries(24, true), week: makeSeries(7, false), month: makeSeries(30, false) };
   const modelRows = [
+    ...["gemini-helium", "gemini-4-hydrogen"].map(name => ({ label: name, name, fast: false, fastKnown: true,
+      count: 4, input: 50000, cacheRead: 200000, cacheWrite: 0, output: 10000, effective: 60000, total: 260000, costCents: 16.5 })),
+    { label: "glm-5.3 · 速度未知", name: "glm-5.3", effort: "high", fast: false, fastKnown: false, count: 8, input: 100000, cacheRead: 400000, cacheWrite: 0, output: 20000, effective: 120000, total: 520000, costCents: 33.2 },
     { label: "kimi-for-coding · 速度未知", name: "kimi-for-coding", fast: false, fastKnown: false, count: 12, input: 12000, cacheRead: 80000, cacheWrite: 0, output: 8000, effective: 20000, total: 100000, costCents: null, unpriced: 12 },
     { label: "swe-2 · 速度未知", name: "swe-2", effort: "high", fast: false, fastKnown: false, count: 30, input: 1000000, output: 500000, cacheRead: 2000000, cacheWrite: 0, effective: 1500000, total: 3500000, costCents: 1110 },
     { label: "gpt-5.6-sol · Fast", name: "gpt-5.6-sol", fast: true, fastKnown: true, count: 42, input: 11_800_000, cacheRead: 36_800_000, cacheWrite: 0, output: 2_400_000, reasoning: 740_000, effective: 14_200_000, total: 51_000_000, costCents: 8_430 },
@@ -60,7 +66,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     { label: "gpt-5.6-terra · 速度未知", name: "gpt-5.6-terra", fast: false, fastKnown: false, count: 18, input: 4_050_000, cacheRead: 12_200_000, cacheWrite: 0, output: 750_000, reasoning: 180_000, effective: 4_800_000, total: 17_000_000, costCents: 990 },
   ];
   const source = (label) => {
-    const origin = (row) => row.name.startsWith("kimi") ? "Kimi Code" : row.name.startsWith("swe") ? "Devin" : row.name.startsWith("grok") ? "Cursor" : row.name.startsWith("claude") ? "Claude Code" : "Codex";
+    const origin = (row) => row.name.startsWith("gemini") ? "Antigravity" : row.name.startsWith("glm") ? "ZCode" : row.name.startsWith("kimi") ? "Kimi Code" : row.name.startsWith("swe") ? "Devin" : row.name.startsWith("grok") ? "Cursor" : row.name.startsWith("claude") ? "Claude Code" : "Codex";
     const rows = modelRows.filter((row) => label === "全部" || origin(row) === label);
     return { label, periodLabel: "最近 30 天", eventCount: rows.reduce((sum, row) => sum + row.count, 0), costAvailable: true, costCoveragePercent: 93.4, modelBreakdowns: { coarse: rows, speed: rows, exact: rows }, trends };
   };
@@ -73,6 +79,8 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
       cursor: { ...source("Cursor"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
       codex: { ...source("Codex"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
       claude: { ...source("Claude Code"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
+      antigravity: { ...source("Antigravity"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
+      zcode: { ...source("ZCode"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
       kimi: { ...source("Kimi Code"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
       devin: { ...source("Devin"), periodLabel: modelRangeLabels[key] || modelRangeLabels.month1 },
     },
@@ -95,7 +103,6 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
       },
       tokens: { period: { effective: 18_500_000, total: 61_500_000 }, today: { effective: 3_100_000, total: 12_600_000 } },
       apiEquivalent: { equivalentCostCents: 2_975, equivalentCostLowCents: 2_975, equivalentCostHighCents: 4_900, inputCostCents: 700, cacheWriteCostCents: 450, cacheReadCostCents: 225, outputCostCents: 1_600, inferredTotalCents: 4_648, inferredTotalLowCents: 4_648, inferredTotalHighCents: 7_656, coveragePercent: 93.4 },
-      quotaEquivalent: { equivalentCostCents: 2_975, equivalentCostLowCents: 2_975, equivalentCostHighCents: 4_900, inferredTotalCents: 4_648, inferredTotalLowCents: 4_648, inferredTotalHighCents: 7_656 },
       tierEvidence: { response: 38, local: 21, unknown: 5 },
     },
     tokens: { today: { effective: 2_900_000, total: 9_800_000 } },
@@ -150,12 +157,68 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     subscription: { ok: true, sampledAt: now }, quota: { windows: [
       { id: "kimi-300", pool: "kimi-300:preview", name: "5 小时", windowMinutes: 300, usedPercent: 25, percentRemaining: 75, resetsAt: now + 2 * 3600000, sampledAt: now },
       { id: "kimi-10080", pool: "kimi-10080:preview", name: "每周", windowMinutes: 10080, usedPercent: 40, percentRemaining: 60, resetsAt: now + 4 * 86400000, sampledAt: now },
-      { id: "kimi-month-total", pool: "kimi-month-total:preview", name: "月度总额度", windowMinutes: null, usedPercent: 10, percentRemaining: 90, resetsAt: now + 15 * 86400000, sampledAt: now },
-      { id: "kimi-month-code", pool: "kimi-month-code:preview", name: "月度 Code", windowMinutes: null, usedPercent: 8, percentRemaining: 92, resetsAt: now + 15 * 86400000, sampledAt: now },
+      { id: "kimi-month-total", pool: "kimi-month-total:preview", name: "月度总额度", windowMinutes: null, usedPercent: 10, percentRemaining: 90, resetsAt: now + 15 * 86400000, paceStartAt: now - 16 * 86400000, sampledAt: now },
+      { id: "kimi-month-code", pool: "kimi-month-code:preview", name: "月度 Code", windowMinutes: null, usedPercent: 8, percentRemaining: 92, resetsAt: now + 15 * 86400000, paceStartAt: now - 16 * 86400000, sampledAt: now },
     ] } };
-  data.sourceStatus.kimi = { ok: true }; data.sources.kimi = source("Kimi Code");
+  data.antigravity = { planName: 'Pro', tokenUsageSupported: true, billingSupported: false, files: 2, scanErrors: [],
+    tokens: { today: { total: 520000 }, month: { total: 520000 } }, requests: { today: 8, month: 8 }, costs: { month: { equivalentCostCents: 33, pricedEvents: 8, coveragePercent: 100 } },
+    subscription: { ok: true, sampledAt: now }, quota: { grouped: true, windows: [
+      ['Gemini Models','weekly',97], ['Gemini Models','5h',92],
+      ['Claude and GPT models','weekly',94], ['Claude and GPT models','5h',97], ['Gemini 4 Argon','weekly',100],
+    ].map(([group,window,remaining],index)=>{
+      const id='antigravity-quota-'+(index+1).toString(16).padStart(24,'0'),windowName=window==='weekly'?'每周':'5 小时';
+      return {id,pool:id+':preview',name:group+' · '+windowName,group,window,windowName,
+        usedPercent:100-remaining,percentRemaining:remaining,windowMinutes:window==='weekly'?10080:300,
+        startsAt:null,resetsAt:now+(window==='weekly'?4*86400000:4*3600000),sampledAt:now};
+    }) } };
+  data.sourceStatus.antigravity = { ok: true }; data.sources.antigravity = source('Antigravity');
+  data.zcode = { planName: "GLM Coding Pro", files: 1, scanErrors: [], tokens: { today: { total: 520000 }, month: { total: 520000 } }, requests: { today: 8, month: 8 }, costs: { month: { equivalentCostCents: 33.2, pricedEvents: 8, coveragePercent: 100 } }, subscription: { ok: true, sampledAt: now }, quota: { windows: [
+    { id: "zcode-300", pool: "zcode-300:preview", name: "5 小时", windowMinutes: 300, usedPercent: 20, percentRemaining: 80, resetsAt: now + 7200000, startsAt: null, sampledAt: now },
+    { id: "zcode-10080", pool: "zcode-10080:preview", name: "每周", windowMinutes: 10080, usedPercent: 50, percentRemaining: 50, resetsAt: now + 4 * 86400000, startsAt: null, sampledAt: now },
+    { id: "zcode-month", pool: "zcode-month:preview", name: "月度工具", windowMinutes: null, usedPercent: 5, percentRemaining: 95, resetsAt: now + 15 * 86400000, startsAt: null, sampledAt: now },
+  ] } };
+  if (previewQuery.get('zcode') === 'buckets') {
+    data.zcode.planName = 'ZCode 1024 Dev Day / ZCode Start Plan';
+    data.zcode.quota.windows = [0, 1, 2, 3].map(index => {
+      const gift = index < 2, model = index % 2 ? 'glm-5.3-flash' : 'glm-5.3';
+      const id = 'zcode-bucket-' + (index + 1).toString(16).padStart(24, '0');
+      const planName = gift ? 'ZCode 1024 Dev Day' : 'ZCode Start Plan';
+      const totalTokens = gift ? 12000000 : 3000000, remainingTokens = gift ? 9000000 : 1500000;
+      return { id, pool: id + ':preview', kind: 'token-bucket', planName, planKey: gift ? 'gift-preview' : 'trial-preview',
+        name: planName + ' · ' + model, models: [model], unit: 'token', period: gift ? 'one_time' : 'daily',
+        totalTokens, remainingTokens, availableTokens: remainingTokens - 10000, reservedTokens: null,
+        percentRemaining: remainingTokens / totalTokens * 100, usedPercent: (1 - remainingTokens / totalTokens) * 100,
+        windowMinutes: null, startsAt: now - 3600000, resetsAt: now + (gift ? 7 * 86400000 : 3600000), sampledAt: now };
+    });
+  }
+  data.sourceStatus.zcode = { ok: true }; data.sources.zcode = source("ZCode");
+  data.sourceStatus.kimi = { ok: true }; data.sources.kimi = { ...source("Kimi Code"), costAvailable: false };
   data.sourceStatus.devin = { ok: true };
   data.sources.devin = source("Devin");
+  const activityRows = [];
+  for (let ago = 0; ago < 400; ago += 1) {
+    const date = new Date(now);
+    date.setDate(date.getDate() - ago);
+    date.setHours(15, 0, 0, 0);
+    const weekday = date.getDay();
+    if (weekday === 0) continue;
+    const wave = 0.35 + 0.65 * Math.abs(Math.sin(ago / 9));
+    const weekend = weekday === 6 ? 0.22 : 1;
+    const total = Math.round((ago === 0 ? 2_800_000 : 180_000 + (ago % 17) * 140_000) * wave * weekend);
+    const count = 1 + (ago % 8);
+    const catalog = [["codex", "gpt-5.6-sol"], ["claude", "claude-opus-4.6"], ["cursor", "grok-4.6"]];
+    catalog.forEach(([source, model], index) => {
+      if (index === 2 && ago % 3 === 0) return;
+      const share = index === 0 ? 0.62 : index === 1 ? 0.28 : 0.1;
+      const tokens = Math.round(total * share);
+      activityRows.push({
+        start: date.getTime(), source, model, total: tokens, count: Math.max(1, Math.round(count * share)),
+        costCents: source === "codex" ? null : Math.round(tokens / 5000),
+        unpriced: source === "codex" ? Math.max(1, Math.round(count * share)) : 0,
+      });
+    });
+  }
+  data.activity = window.ActivityCalendar.build(activityRows, now);
   data.quotaInsights = [
     { id: "cursor-models", label: "Cursor 模型池", usedPercent: 91.24, remainingPercent: 8.76, resetsAt: data.billingCycleEnd, forecast: { status: "exhaust", exhaustionAt: now + 26 * 3_600_000 } },
     { id: "cursor-api", label: "Cursor API 池", usedPercent: 34.5, remainingPercent: 65.5, resetsAt: data.billingCycleEnd, forecast: { status: "safe", exhaustionAt: now + 35 * 86_400_000 } },
@@ -164,12 +227,12 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     { id: "claude-300", label: "Claude 5 小时", usedPercent: 65, remainingPercent: 35, resetsAt: now + 18 * 60_000, forecast: { status: "safe", exhaustionAt: now + 2.5 * 3_600_000 } },
     { id: "claude-10080", label: "Claude 每周", usedPercent: 15, remainingPercent: 85, resetsAt: now + 6.8 * 86_400_000, forecast: { status: "safe", exhaustionAt: now + 26 * 86_400_000 } },
   ];
+  data.quotaInsights.push(...data.zcode.quota.windows.map(w => ({ id: w.id, label: `ZCode ${w.name}`, usedPercent: w.usedPercent, remainingPercent: w.percentRemaining, resetsAt: w.resetsAt, forecast: { status: "unknown" } })));
   data.quotaInsights.push(...data.kimi.quota.windows.map(w => ({ id: w.id, label: `Kimi Code ${w.name}`, usedPercent: w.usedPercent, remainingPercent: w.percentRemaining, resetsAt: w.resetsAt, forecast: { status: "unknown" } })));
   data.claude.quota.primary = data.claude.quota.windows[0];
   data.quotaInsights.push(...data.devin.quota.windows.map(w => ({ id: `devin-${w.windowMinutes}`, label: `Devin ${w.name}`,
     usedPercent: w.usedPercent, remainingPercent: w.percentRemaining, resetsAt: w.resetsAt, forecast: { status: "unknown", exhaustionAt: null } })));
   data.claude.quota.secondary = data.claude.quota.windows[1];
-  const previewQuery = new URLSearchParams(location.search);
   const sharedPreview = previewQuery.get("subscription") === "x";
   if (sharedPreview) {
     const startsAt = now - 2.5 * 86400000, resetsAt = now + 4.5 * 86400000;
@@ -196,7 +259,12 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
         forecast: { status: "safe", exhaustionAt: now + 11.9 * 86400000 } } : q);
   }
   const previewSettings = { opacity: 0.96, compact: false, orbMode: previewQuery.get("orb") === "1", orbPool: previewQuery.get("orbPool") || "cursor-models", orbDisplayMode: previewQuery.get("orbDisplay") || "quota", orbPoolShape: previewQuery.get("shape") || "sphere", orbPoolCombined: previewQuery.get("combined") === "1", intervalMs: 30_000, activeTab: previewQuery.get("tab") || "models", modelRange: "month1", modelPrecision: "speed", trendRange: "day", trendMetric: "total", trendBreakdown: true, trendSpeedBreakdown: previewQuery.get("speed") === "1", dataSource: "all", quotaLevelPool: previewQuery.get("pool") || "cursor-models", eventSource: "all", pricingSource: "all", tokenDisplayVersion: 2, smartDock: false, privacyMode: previewQuery.get("privacy") === "1", quotaAlerts: false, alertThreshold: 20, taskbarMeters: true, taskbarMetersSecondary: true };
+  previewSettings.fullscreenLayout = previewQuery.get("layout") || "features";
+  previewSettings.fullscreenProvider = previewQuery.get("provider") || "all";
   const previewEvents = [
+    ...["gemini-4-helium", "gemini-4-hydrogen"].map((model, index) => ({ source: "antigravity", timestamp: now - 8000 - index * 1000,
+      model, fast: false, fastKnown: true, input: 50000, cacheRead: 200000, cacheWrite: 0, output: 10000, equivalentCostCents: 16.5 })),
+    { source: "zcode", timestamp: now - 10000, model: "glm-5.3", effort: "high", fast: false, fastKnown: false, input: 100000, cacheRead: 400000, cacheWrite: 0, output: 20000, equivalentCostCents: 33.2 },
     { source: "kimi", timestamp: now - 20000, model: "kimi-for-coding", fast: false, fastKnown: false, input: 12000, cacheRead: 80000, cacheWrite: 0, output: 8000, equivalentCostCents: null },
     { source: "devin", timestamp: now - 30000, model: "swe-2-high", effort: "high", fast: false, fastKnown: false, input: 1000000, output: 500000, cacheRead: 2000000, cacheWrite: 0, equivalentCostCents: 1110 },
     { source: "codex", timestamp: now - 90_000, model: "gpt-5.6-sol", effort: "high", fast: true, fastKnown: true, input: 120_000, output: 24_000, cacheRead: 410_000, cacheWrite: 36_000, equivalentCostCents: 86 },
@@ -208,6 +276,21 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     input: 24000, output: 1200, cacheRead: 84000, cacheWrite: 0, equivalentCostCents: 11.72,
     billingCurrency: "USD", billingAmount: "0.0000000000", billingKind: "official",
     billingBasis: { source: "cursor-dashboard-v2", usageType: "included" } });
+  Object.entries(data.sources).filter(([key]) => key !== "all").forEach(([key, usage], index) => {
+    const recent = previewEvents.find((event) => event.source === key);
+    if (recent) {
+      const { timestamp, input, output, cacheRead, cacheWrite, ...event } = recent;
+      usage.lastEvent = { ...event, at: timestamp, tokens: { input, output, cacheRead, cacheWrite } };
+    }
+    const today = (key === "cursor" ? data : data[key])?.tokens?.today?.total;
+    const pricedBucket = (bucket) => ({ ...bucket, pricedEquivalentCostCents: usage.costAvailable ? bucket.equivalentCostCents : null });
+    usage.trends = { ...usage.trends, day: usage.trends.day.map(pricedBucket), month: usage.trends.month.map(pricedBucket), week: makeSeries(7, false, index + 1).map((bucket, day) => {
+      const date = new Date(now);
+      date.setHours(0, 0, 0, 0);
+      date.setDate(date.getDate() - (6 - day));
+      return { ...pricedBucket(bucket), start: +date, end: date.setDate(date.getDate() + 1), total: day === 6 ? today ?? bucket.total : bucket.total };
+    }) };
+  });
   const previewPricingCurrent = {
     id: 2,
     fetchedAt: now,
@@ -240,7 +323,10 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
       },
     },
   };
+  previewPricingCurrent.modelsBySource.antigravity = Object.fromEntries(["gemini-helium", "gemini-4-hydrogen"].map(name =>
+    [name, { standard: { short: { input: 1.5, output: 7.5, cacheRead: .075, cacheWrite: 1.5 } } }]));
   previewPricingCurrent.modelsBySource.devin = { "swe-2": { standard: { short: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 } } } };
+  previewPricingCurrent.modelsBySource.zcode = { "glm-5.3": { standard: { short: { input: 1.4, output: 4.4, cacheRead: .26, cacheWrite: 1.4 } } } };
   previewPricingCurrent.modelsBySource.kimi = {
     "k3-256k": { standard: { short: { input: 3, output: 15, cacheRead: .3, cacheWrite: 3, cacheWrite1h: 6 } } },
     "k3.1-pro": { standard: { short: { input: 2, output: 10, cacheRead: .2, cacheWrite: 2 } } },
@@ -283,6 +369,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
   };
   const previewTimeline = (pool = "cursor-models", cycleKey = "reset:current") => {
     if (sharedPreview && ["cursor-models", "cursor-weekly", "other-models"].includes(pool)) pool = "cursor-weekly";
+    const antigravityWindow = data.antigravity.quota.windows.find(w => w.id === pool);
     let cycles = previewCycles, series = previewSeries(cycleKey);
     if (pool === "cursor-weekly") {
       cycles = [0,1].map(index=>{
@@ -295,23 +382,53 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
       series = Array.from({length:24},(_,index)=>({at:cycle.startAt+index/23*(Math.min(now,cycle.endAt)-cycle.startAt),
         usedPercent: index/23*(100-cycle.endRemaining), remainingPercent:100-index/23*(100-cycle.endRemaining)}));
     }
-    if (pool.startsWith("devin-") || pool.startsWith("kimi-")) {
-      const window = pool.startsWith("kimi-") ? data.kimi.quota.windows.find(w => w.id === pool) : data.devin.quota.windows.find(w => `devin-${w.windowMinutes}` === pool);
-      const duration = (window.windowMinutes || 30 * 1440) * 60000;
-      cycles = [0, 1].map(index => {
+    if (pool.startsWith("antigravity-") || pool.startsWith("zcode-") || pool.startsWith("devin-") || pool.startsWith("kimi-")) {
+      const window = antigravityWindow ?? (pool.startsWith("zcode-") ? data.zcode.quota.windows.find(w => w.id === pool) : pool.startsWith("kimi-") ? data.kimi.quota.windows.find(w => w.id === pool) : data.devin.quota.windows.find(w => `devin-${w.windowMinutes}` === pool));
+      const start = window.paceStartAt ?? (window.kind === "token-bucket" ? window.startsAt : null);
+      const duration = start != null ? window.resetsAt - start : (window.windowMinutes || 30 * 1440) * 60000;
+      const gemini = antigravityWindow?.group === "Gemini Models";
+      cycles = (window.period === "one_time" ? [0] : [0, 1]).map(index => {
         const endAt = window.resetsAt - index * duration, startAt = endAt - duration;
+        const reference = { startAt, endAt, estimated: true };
+        if (pool.startsWith("kimi-month-")) reference.basis = "previous-reset";
         return { key: index ? "reset:prev" : "reset:current", current: !index,
           label: `${index ? "上期" : "当前"} · ${window.name}`, startAt, endAt, sampleCount: 24,
-          startRemaining: 100, endRemaining: index ? 60 : window.percentRemaining,
-          reference: pool.startsWith("kimi-month-") ? null : { startAt, endAt, estimated: true } };
+          startRemaining: gemini ? 98 : 100, endRemaining: index ? 60 : window.percentRemaining,
+          ...(gemini && !index ? { openingFullSample: { at: startAt - 240_000, usedPercent: 0, remainingPercent: 100 } } : {}),
+          reference: pool.startsWith("antigravity-") || pool.startsWith("zcode-") || (reference.basis && index) ? null : reference };
       });
       const cycle = cycles.find(c => c.key === cycleKey) || cycles[0];
-      series = Array.from({ length: 24 }, (_, index) => ({
-        at: cycle.startAt + index / 23 * (Math.min(now, cycle.endAt) - cycle.startAt),
-        remainingPercent: 100 - index / 23 * (100 - cycle.endRemaining),
-        usedPercent: index / 23 * (100 - cycle.endRemaining),
-      }));
+      const firstSampleAt = cycle.startAt + (gemini ? 120_000 : 0);
+      series = Array.from({ length: 24 }, (_, index) => {
+        const remainingPercent = cycle.startRemaining - index / 23 * (cycle.startRemaining - cycle.endRemaining);
+        return { at: firstSampleAt + index / 23 * (Math.min(now, cycle.endAt) - firstSampleAt),
+          remainingPercent, usedPercent: 100 - remainingPercent };
+      });
     }
+    const selected = cycles.find((item) => item.key === cycleKey) || cycles[0];
+    const local = /^(antigravity-|devin-|kimi-|zcode-(?:300|10080)$)/.test(pool);
+    const supportsEquivalent = local || /^(codex|claude)-/.test(pool) || ["cursor-models", "cursor-weekly", "other-models"].includes(pool);
+    const source = pool.startsWith("other-models") ? "cursor" : pool.split("-")[0];
+    const antigravityModels = { "Gemini Models": ["gemini-4-neon", "gemini-4-helium", "gemini-4-hydrogen"],
+      "Claude and GPT models": ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-oss-120b"], "Gemini 4 Argon": ["gemini-4-argon"] };
+    const modelNames = { codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra"],
+      claude: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"],
+      antigravity: antigravityModels[antigravityWindow?.group],
+      devin: ["swe-2", "claude-opus-5-5", "claude-sonnet-5-5"],
+      kimi: ["kimi-k3", "kimi-k2.7-code-highspeed", "kimi-k3.1-pro"],
+      zcode: ["glm-5.3", "glm-5.2", "glm-5.3-flash"],
+      cursor: ["composer-2.5", "grok-4.7", "gpt-5.5"] };
+    const cents = antigravityWindow?.group === "Claude and GPT models"
+      ? (selected?.current ? 2_410 : 4_620) : (selected?.current ? 7_260 : 12_840);
+    const usedPercent = 100 - selected?.endRemaining;
+    const cycleApiUsage = supportsEquivalent ? {
+      scope: local ? "local" : "pool", modelGroup: antigravityWindow?.group, cents, usedPercent,
+      theoreticalCents: (!local || antigravityWindow) && usedPercent > 0 ? cents * 100 / usedPercent : null,
+      sampledAt: series.at(-1)?.at,
+      pricedRecords: selected?.current ? 182 : 230,
+      totalRecords: selected?.current ? 190 : 230,
+      models: modelNames[source].map((model, index, models) => ({ source, model, costCents: models.length === 1 ? cents : cents * [0.64, 0.26, 0.10][index] })),
+    } : null;
     return {
     pools: [
       { id: "cursor-models", label: "Cursor 模型池", hasData: !sharedPreview },
@@ -321,6 +438,8 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
       { id: "codex-10080", label: "Codex 每周", hasData: true },
       { id: "claude-300", label: "Claude 5 小时", hasData: true },
       { id: "claude-10080", label: "Claude 每周", hasData: true },
+      ...data.antigravity.quota.windows.map(w => ({ id: w.id, label: `Antigravity ${w.name}`, source: "antigravity", hasData: true })),
+      ...data.zcode.quota.windows.map(w => ({ id: w.id, label: `ZCode ${w.name}`, source: "zcode", hasData: true })),
       ...data.kimi.quota.windows.map(w => ({ id: w.id, label: `Kimi Code ${w.name}`, source: "kimi", hasData: true })),
       { id: "devin-1440", label: "Devin 每日", hasData: true },
       { id: "devin-10080", label: "Devin 每周", hasData: true },
@@ -328,26 +447,16 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
     ],
     pool,
     cycles,
-    cycle: cycles.find((item) => item.key === cycleKey) || cycles[0],
+    cycle: selected,
+    cycleApiUsage,
     series,
   }; };
   data.quotaTimeline = previewTimeline();
-  const monthlyWindows = [data.codex.quota.primary, data.codex.quota.secondary];
-  const monthlySamples = Array.from({ length: 6 }, (_, index) => ({
-    source: "codex", windowMinutes: 10080,
-    resetsAt: monthlyWindows[1].resetsAt - (index + 1) * 7 * 86_400_000,
-    timestamp: monthlyWindows[1].resetsAt - (index + 1) * 7 * 86_400_000 - 60_000,
-    usedPercent: 65 + index * 4,
-  }));
   if (previewQuery.get("shortLimit") === "absent") {
     data.codex.quota.primary = null;
     data.codex.quota.shortLimit = "absent";
-    data.codex.quota.windows = [monthlyWindows[1]];
+    data.codex.quota.windows = [data.codex.quota.secondary];
   }
-  data.codex.monthlyQuota = window.CodexMonthly.buildCodexMonthly({
-    windows: data.codex.quota.windows || monthlyWindows, shortLimit: data.codex.quota.shortLimit,
-    samples: previewQuery.get("monthlyHistory") === "missing" ? [] : previewQuery.get("monthlyHistory") === "partial" ? monthlySamples.slice(1) : monthlySamples, now,
-  });
   const previewWindowState = { fullscreen: new URLSearchParams(location.search).get("fullscreen") === "1" };
   const listeners = { snapshot: [], settings: [], windowState: [] };
   window.widget = {
@@ -364,6 +473,9 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
         { source: "cursor", model: "claude-opus-4-6", costCents: 1456, input: 400000, cacheRead: 42000000, cacheWrite: 120000, output: 180000, count: 38, unpriced: 0 },
         { source: "cursor", model: "grok-4.6", costCents: 176, input: 100000, cacheRead: 6000000, cacheWrite: 0, output: 62800, count: 12, unpriced: 0 },
         { source: "codex", model: "gpt-5.6", costCents: 62, input: 100000, cacheRead: 12931400, cacheWrite: 0, output: 50000, count: 13, unpriced: 0 },
+        ...["gemini-4-helium", "gemini-4-hydrogen"].map(model => ({ source: "antigravity", model, costCents: 16.5,
+          input: 50000, cacheRead: 200000, cacheWrite: 0, output: 10000, count: 4, unpriced: 0 })),
+        { source: "zcode", model: "glm-5.3", effort: "high", costCents: 33.2, input: 100000, cacheRead: 400000, cacheWrite: 0, output: 20000, count: 8, unpriced: 0 },
         { source: "kimi", model: "kimi-for-coding", costCents: null, input: 12000, cacheRead: 80000, cacheWrite: 0, output: 8000, count: 12, unpriced: 12 },
         { source: "devin", model: "swe-2-high", costCents: 1110, input: 1000000, cacheRead: 2000000, cacheWrite: 0, output: 500000, count: 30, unpriced: 0 },
       ].filter((r) => source === "all" || r.source === source);
@@ -379,7 +491,7 @@ if (!window.widget && new URLSearchParams(location.search).has("preview")) {
         ...window.TrendRange.labels(range.boundaries[index], range.boundaries[index + 1], range.bucket),
       }));
       const source = (label) => ({ label, costAvailable: true, costCoveragePercent: 100, trends: { custom: series } });
-      return { range, sources: { all: source("全部"), cursor: source("Cursor"), codex: source("Codex"), claude: source("Claude Code"), devin: source("Devin"), kimi: source("Kimi Code") } };
+      return { range, sources: { all: source("全部"), cursor: source("Cursor"), codex: source("Codex"), claude: source("Claude Code"), devin: source("Devin"), kimi: source("Kimi Code"), zcode: source("ZCode"), antigravity: source("Antigravity") } };
     },
     getQuotaTimeline: async (payload = {}) => {
       const pool = payload.pool || previewSettings.quotaLevelPool;

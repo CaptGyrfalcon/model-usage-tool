@@ -1,6 +1,6 @@
 # 参与贡献
 
-感谢你愿意改进这个非官方用量挂件。提交代码即表示你同意以 [MIT License](LICENSE) 授权该贡献，版权声明可保留你的名字。维护者可能在后续版本更换许可证；你提交的代码仍按 MIT 再许可。
+感谢你愿意改进这个非官方用量挂件。提交代码即表示你同意按本项目的 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE) 授权该贡献。你可以在版权声明中保留署名。
 
 ## 开发环境
 
@@ -62,3 +62,11 @@ npm test
 Kimi Code 接入细节、计费限制及全部渠道验收矩阵见
 [渠道接入指南](docs/channel-integration.md#kimi-code-实现依据2026-10-23)。
 使用 `npm run test:kimi-ui` 检查合成界面；真实账号只做脱敏只读检查。
+
+ZCode 的本地 SQLite、登录加密格式、官方原价及额度权限限制见
+[ZCode 接入依据](docs/channel-integration.md#zcode-实现依据2026-10-24)。
+运行 `npm run test:zcode-ui` 检查七来源、模型 / 环图 / 趋势 / 请求 / 价目、
+三窗口额度、未知美元容量、迷你 / 全屏、额度球 / 独立池及小票；夹具只能使用合成数据。
+
+ZCode 体验套餐 / 已领取 Token 卡合成场景：`npm run test:zcode-ui -- --buckets`；
+禁止用活动 preview 的发放配置冒充账号余额，真实只读核对不得输出设备标识或 Token 余额。

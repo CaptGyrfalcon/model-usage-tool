@@ -3,6 +3,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { createInterface } = require('node:readline');
+const { readOfficialUsage, UNAVAILABLE, LOGIN_REQUIRED } = require('./kimi-login.cjs');
+const { isKimiMonthlyPool, kimiMonthlyReference } = require('./kimi-quota-cycle.cjs');
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const kimiHome = (env = process.env) => path.resolve(env.KIMI_CODE_HOME || env.KIMI_HOME || path.join(os.homedir(), '.kimi-code'));
@@ -10,10 +12,20 @@ const credentialsFile = (env = process.env) => env.KIMI_USAGE_CREDENTIALS_FILE |
 const sessionsDir = (env = process.env) => env.KIMI_SESSIONS_DIR || path.join(kimiHome(env), 'sessions');
 const numeric = v => v == null || v === '' || typeof v === 'boolean' ? null : Number.isFinite(Number(v)) ? Number(v) : null;
 const time = v => numeric(v) != null ? (Number(v) < 1e12 ? Number(v) * 1000 : Number(v)) : typeof v === 'string' ? Date.parse(v) || null : null;
-const PARSER_VERSION = 2;
+const PARSER_VERSION = 3;
+const DESKTOP_USAGE_FIELDS = ['inputOther', 'output', 'inputCacheRead', 'inputCacheCreation'];
 function requestModel(value) {
-  if (typeof value !== 'string' || !value.trim() || value === 'agent-loop') return 'unknown';
-  return value.replace(/^kimi-code\//, '');
+  const model = typeof value === 'string' ? value.trim().replace(/^kimi-code\//, '') : '';
+  return model && model !== 'agent-loop' ? model : 'unknown';
+}
+
+function recordedStepModel(records, usage, endedAt) {
+  if (endedAt == null) return null;
+  const tokens = DESKTOP_USAGE_FIELDS.map(key => usage[key]);
+  if (!tokens.every(value => Number.isSafeInteger(value) && value >= 0)) return null;
+  const models = new Set(records.filter(record => record.timestamp <= endedAt
+    && tokens.every((value, index) => value === record.tokens[index])).map(record => record.model));
+  return models.size === 1 ? models.values().next().value : null;
 }
 
 function readCredential(file = credentialsFile()) {
@@ -21,9 +33,15 @@ function readCredential(file = credentialsFile()) {
     const c = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (typeof c.access_token !== 'string' || !c.access_token) throw new Error();
     // A JWT identity survives token rotation; opaque tokens safely invalidate caches.
-    let identity = c.access_token;
-    try { const claims = JSON.parse(Buffer.from(c.access_token.split('.')[1], 'base64url')); if (claims.sub) identity = `${claims.iss || ''}:${claims.sub}`; } catch {}
-    return { secret: c.access_token, accountKey: hash(identity).slice(0, 24) };
+    let identity = c.access_token, expiresAt = numeric(c.expires_at) > 0 ? Number(c.expires_at) * 1000 : null;
+    try {
+      const claims = JSON.parse(Buffer.from(c.access_token.split('.')[1], 'base64url'));
+      if (claims.sub) identity = `${claims.iss || ''}:${claims.sub}`;
+      if (expiresAt == null && numeric(claims.exp) > 0) expiresAt = Number(claims.exp) * 1000;
+    } catch {}
+    return { secret: c.access_token, accountKey: hash(identity).slice(0, 24), expiresAt,
+      canRefresh: typeof c.refresh_token === 'string' && c.refresh_token.length > 0,
+      fingerprint: hash(c.access_token) };
   } catch (e) { if (e.code === 'ENOENT') return null; throw new Error('Kimi Code 登录配置无法读取'); }
 }
 
@@ -62,27 +80,77 @@ function normalizeStatus(payload, now = Date.now()) {
   return { planName: 'Kimi Code（套餐未知）', quota: { windows: [...new Map(windows.map(w => [w.id, w])).values()] }, sampledAt: now };
 }
 
-async function fetchSubscription(history, { now = Date.now(), file = credentialsFile(), fetchImpl = fetch, cachedOnly = false, force = false } = {}) {
+async function fetchSubscription(history, { now = Date.now(), file = credentialsFile(), fetchImpl = fetch, cachedOnly = false, force = false, refreshUsageImpl = readOfficialUsage } = {}) {
   let credential;
   try { credential = readCredential(file); } catch (e) { history.saveCache('kimi-active-account', { accountKey: null }); return { error: e.message, ok: false }; }
   const accountKey = credential?.accountKey || null;
   history.saveCache('kimi-active-account', { accountKey });
   if (!credential) return { ok: false, error: '未找到 Kimi Code 登录，请先在本机 Kimi Code 登录' };
   const key = `kimi-subscription:${accountKey}`, previous = history.loadCache(key)?.value;
-  const decorate = (value, cached, error = null) => ({ ...value, accountKey, cached, ok: !error, error,
-    quota: { windows: value.quota.windows.map(w => ({ ...w, pool: `${w.id}:${accountKey}`, expired: w.resetsAt != null && w.resetsAt <= now })) } });
+  const decorate = (value, cached, error = null) => {
+    const windows = value.quota.windows.map(w => ({ ...w, pool: `${w.id}:${accountKey}`, expired: w.resetsAt != null && w.resetsAt <= now }));
+    const monthly = windows.filter(w => isKimiMonthlyPool(w.id) && w.resetsAt > now);
+    if (monthly.length) {
+      const samples = history.getQuotaSamples({ source: 'kimi', end: value.sampledAt + 1, copy: false });
+      for (const w of monthly) {
+        const reference = kimiMonthlyReference({ ...w, timestamp: w.sampledAt }, samples);
+        if (reference) w.paceStartAt = reference.startAt;
+      }
+    }
+    return { ...value, accountKey, cached, ok: !error, error, quota: { windows } };
+  };
   if (cachedOnly) return previous ? { ...decorate(previous, true), pending: true } : { accountKey, ok: false, pending: true, error: 'Kimi Code 额度等待联网同步' };
   const attempt = history.loadCache(`${key}:attempt`)?.value;
   if (!force && previous && now >= previous.sampledAt && now - previous.sampledAt < 60000) return decorate(previous, true);
-  if (!force && attempt?.error && now >= attempt.at && now - attempt.at < 60000)
+  if (!force && attempt?.error && attempt.fingerprint === credential.fingerprint && now >= attempt.at && now - attempt.at < 60000)
     return previous ? decorate(previous, true, attempt.error) : { accountKey, ok: false, error: attempt.error };
   try {
-    const response = await fetchImpl('https://api.kimi.com/coding/v1/usages', {
-      headers: { Authorization: `Bearer ${credential.secret}`, Accept: 'application/json' },
+    const request = c => fetchImpl('https://api.kimi.com/coding/v1/usages', {
+      headers: { Authorization: `Bearer ${c.secret}`, Accept: 'application/json' },
       redirect: 'error', signal: AbortSignal.timeout(15000),
     });
-    if (!response.ok) throw new Error([401, 403].includes(response.status) ? 'Kimi Code 登录已失效，请在 Kimi Code 重新登录' : `Kimi Code 额度查询失败（HTTP ${response.status}）`);
-    const value = normalizeStatus(await response.json(), now);
+    const renew = async () => {
+      const current = readCredential(file);
+      if (current?.accountKey !== accountKey) throw new Error('Kimi Code 账号已变化，等待下次同步');
+      if (!current.canRefresh) throw new Error(LOGIN_REQUIRED);
+      try { await refreshUsageImpl({ file }); }
+      catch {
+        // Only the official manager can determine that a refresh grant is
+        // rejected (and persist its revoked tombstone). A timeout is not logout.
+        const after = readCredential(file);
+        throw new Error(after?.accountKey === accountKey && !after.canRefresh ? LOGIN_REQUIRED : UNAVAILABLE);
+      }
+      const after = readCredential(file);
+      if (after?.accountKey !== accountKey) throw new Error('Kimi Code 账号已变化，等待下次同步');
+      // Query with the exact credential we track. A custom provider OAuth ref
+      // in the local server must never lend another account's quota to this one.
+      const response = await request(after);
+      if (!response.ok) { await response.body?.cancel?.(); throw new Error(UNAVAILABLE); }
+      return response.json();
+    };
+    let payload;
+    if (credential.canRefresh && credential.expiresAt != null && credential.expiresAt <= now + 60000) payload = await renew();
+    else {
+      let response = await request(credential);
+      if (response.status === 401) {
+        await response.body?.cancel?.();
+        const latest = readCredential(file);
+        if (latest?.accountKey !== accountKey) throw new Error('Kimi Code 账号已变化，等待下次同步');
+        // Adopt the client's freshly rotated token before asking it to renew.
+        if (latest.secret !== credential.secret) response = await request(latest);
+      }
+      if (response.status === 401) {
+        await response.body?.cancel?.();
+        payload = await renew();
+      } else {
+        if (!response.ok) {
+          await response.body?.cancel?.();
+          throw new Error('Kimi Code 额度暂不可用，已保留最近成功数据');
+        }
+        payload = await response.json();
+      }
+    }
+    const value = normalizeStatus(payload, now);
     if (readCredential(file)?.accountKey !== accountKey) throw new Error('Kimi Code 账号已变化，等待下次同步');
     history.saveCache(key, value);
     history.saveCache(`${key}:attempt`, { at: now, error: null });
@@ -96,8 +164,9 @@ async function fetchSubscription(history, { now = Date.now(), file = credentials
       history.saveCache('kimi-active-account', { accountKey: currentAccount });
       return { accountKey: currentAccount, ok: false, cached: false, error: 'Kimi Code 账号已变化，等待下次同步' };
     }
-    const error = /^Kimi Code /.test(e.message) ? e.message : 'Kimi Code 额度暂不可用，已保留最近成功数据';
-    history.saveCache(`${key}:attempt`, { at: now, error });
+    const error = [UNAVAILABLE, LOGIN_REQUIRED, 'Kimi Code 未返回可识别的额度，保持未知'].includes(e.message)
+      ? e.message : 'Kimi Code 额度暂不可用，已保留最近成功数据';
+    history.saveCache(`${key}:attempt`, { at: now, error, fingerprint: credential.fingerprint });
     return previous ? decorate(previous, true, error) : { accountKey, ok: false, cached: false, error };
   }
 }
@@ -145,7 +214,8 @@ async function scanFile(file) {
         if (row.type === 'metadata') { origin = row.created_at ?? null; return; }
         const scope = row.agentId || agent;
         if (row.type === 'context.append_loop_event' && row.event?.type === 'step.begin') {
-          desktopSteps.set(scope, { turnId: row.event.turnId, step: row.event.step, startedAt: time(row.time), request: null });
+          const { turnId, step, uuid } = row.event;
+          desktopSteps.set(scope, { turnId, step, uuid, startedAt: time(row.time), request: null, usageRecords: [] });
           return;
         }
         if (row.type === 'llm.request') {
@@ -158,16 +228,30 @@ async function scanFile(file) {
           }
           return;
         }
+        if (row.type === 'usage.record') {
+          // Some wire logs omit llm.request. Keep model evidence local to the
+          // active step and continue taking the event ID and totals from step.end.
+          const step = desktopSteps.get(scope), timestamp = time(row.time), model = requestModel(row.model);
+          if (step?.startedAt != null && timestamp != null && timestamp >= step.startedAt
+            && row.usageScope === 'turn' && model !== 'unknown') {
+            step.usageRecords.push({ timestamp, model, tokens: DESKTOP_USAGE_FIELDS.map(key => row.usage?.[key]) });
+          }
+          return;
+        }
         if (row.type === 'context.append_loop_event' && row.event?.type === 'step.end') {
           const e = row.event, step = desktopSteps.get(scope);
           if (step && e.turnId === step.turnId && e.step === step.step && e.messageId && e.usage) {
+            const timestamp = time(row.time);
             const previous = events.get(`kimi:${hash(String(e.messageId))}`);
-            const model = step.request?.model && step.request.model !== 'unknown' ? step.request.model : previous?.model;
+            const request = step.request?.model === 'unknown' ? null : step.request?.model;
+            const metadata = previous?.model === 'unknown' ? null : previous?.model;
+            const model = request || metadata || (step.uuid && step.uuid === e.uuid
+              ? recordedStepModel(step.usageRecords, e.usage, timestamp) : null);
             consume({ type: 'StatusUpdate', payload: { message_id: e.messageId, model,
               effort: step.request?.effort, evidencePriority: 2, token_usage: {
                 input_other: e.usage.inputOther, output: e.usage.output,
                 input_cache_read: e.usage.inputCacheRead, input_cache_creation: e.usage.inputCacheCreation,
-              } } }, time(row.time));
+              } } }, timestamp);
           }
           desktopSteps.delete(scope);
           return;

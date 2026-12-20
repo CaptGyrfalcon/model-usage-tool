@@ -7,6 +7,7 @@ function rateOf(tier) {
     cacheRead: rate.cacheRead == null ? null : Number(rate.cacheRead),
     cacheWrite: rate.cacheWrite == null ? null : Number(rate.cacheWrite),
     cacheWrite1h: rate.cacheWrite1h == null ? null : Number(rate.cacheWrite1h),
+    ...(rate.cacheWrite12h == null ? {} : { cacheWrite12h: Number(rate.cacheWrite12h) }),
     output: rate.output == null ? null : Number(rate.output),
   };
 }
@@ -16,7 +17,8 @@ function longRateOf(tier) {
   const short = rateOf(tier.short);
   const long = rateOf(tier.long);
   if (!short || !long) return null;
-  if (short.input === long.input && short.cacheRead === long.cacheRead && short.cacheWrite === long.cacheWrite && short.output === long.output) {
+  if (short.input === long.input && short.cacheRead === long.cacheRead && short.cacheWrite === long.cacheWrite
+    && short.cacheWrite1h === long.cacheWrite1h && short.cacheWrite12h === long.cacheWrite12h && short.output === long.output) {
     return null;
   }
   return long;
@@ -30,6 +32,8 @@ function flattenPricingSnapshot(snapshot, { source = "all" } = {}) {
   if (source === "all" || source === "claude") catalogs.push(["claude", bySource.claude || {}]);
   if (source === "all" || source === "devin") catalogs.push(["devin", bySource.devin || {}]);
   if (source === "all" || source === "kimi") catalogs.push(["kimi", bySource.kimi || {}]);
+  if (source === "all" || source === "zcode") catalogs.push(["zcode", bySource.zcode || {}]);
+  if (source === "all" || source === "antigravity") catalogs.push(["antigravity", bySource.antigravity || {}]);
   if (!catalogs.length && snapshot?.models) catalogs.push(["cursor", snapshot.models]);
 
   const rows = [];

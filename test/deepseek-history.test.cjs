@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { UsageHistory } = require('../src/history.cjs');
 const { buildDeepSeekArchive, importDeepSeekArchive, uncoveredHarnessEvents, historyCacheKey } = require('../src/deepseek-history.cjs');
-const { buildBalanceTimeline } = require('../src/balance-timeline.cjs');
+const { buildBalanceTimeline, cyclesCovering, cyclesFromTimestamps } = require('../src/balance-timeline.cjs');
 const { buildModelUsage } = require('../src/lib.cjs');
 const DAY=86400000, first=Date.parse('2026-08-02T00:00:00+08:00'), bonus=Date.parse('2026-10-03T00:00:00+08:00');
 function fixture() {
@@ -67,6 +67,34 @@ test('history import is atomic, repeatable, account isolated and cannot overwrit
     assert.equal(samples.find(row=>row.at===sample.timestamp).origin,'observed');
     assert.deepEqual(history.getBalanceSamples({accountKey:'other-account',currency:'CNY',end:fixture().now}),[]);
   }finally{history.close();}
+});
+test('balance cycles come from timestamps and the chart reads only the selected window', () => {
+  const history = new UsageHistory(':memory:');
+  try {
+    const day = 86_400_000;
+    const start = Date.parse('2026-10-20T00:10:00');
+    for (let i = 0; i < 400; i += 1) history.saveBalanceSample({
+      source: 'deepseek', accountKey: 'acct', currency: 'CNY', timestamp: start + i * 60_000,
+      total: 10 + i / 100, toppedUp: 8, granted: 2, origin: 'observed',
+    });
+    history.saveBalanceSample({
+      source: 'deepseek', accountKey: 'acct', currency: 'CNY', timestamp: start + day + 60_000,
+      total: 3, toppedUp: 1, granted: 2, origin: 'observed',
+    });
+    const now = start + day + 120_000;
+    const stamps = history.listBalanceTimestamps({ accountKey: 'acct', currency: 'CNY', end: now + 1 });
+    const cycles = cyclesFromTimestamps(stamps, 'day', now);
+    const bounds = history.balanceBounds({ accountKey: 'acct', currency: 'CNY', end: now + 1 });
+    assert.equal(cyclesCovering(bounds.minAt, bounds.maxAt, 'day', now).length, cycles.length);
+    assert.equal(cycles.length, 2);
+    const selected = cycles[0];
+    const windowSamples = history.getBalanceSamples({ accountKey: 'acct', currency: 'CNY', start: selected.startAt, end: selected.endAt });
+    assert.equal(windowSamples.length, 1);
+    const timeline = buildBalanceTimeline(windowSamples, { currency: 'CNY', range: 'day', cycleKey: selected.key, now, cycles });
+    assert.equal(timeline.cycles.length, 2);
+    assert.equal(timeline.series.length, 1);
+    assert.equal(timeline.series[0].balance, 3);
+  } finally { history.close(); }
 });
 test('covered account day totals suppress duplicate local requests and leave the current day to Harness logs',()=>{
   const {start,end}=buildDeepSeekArchive(fixture()).metadata;

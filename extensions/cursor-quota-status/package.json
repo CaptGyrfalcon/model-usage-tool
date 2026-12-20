@@ -1,0 +1,32 @@
+{
+  "name": "cursor-quota-status",
+  "displayName": "Cursor 剩余额度",
+  "description": "在窗口底部状态栏显示剩余额度百分比和进度条。Cursor 登录显示一方与三方两个额度池；只有自家模型池的订阅只显示一方。",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "SEE LICENSE IN LICENSE",
+  "private": true,
+  "engines": {
+    "vscode": "^1.93.0"
+  },
+  "main": "./extension.cjs",
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": {
+      "supported": true
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "cursorQuotaStatus.refresh",
+        "title": "刷新 Cursor 剩余额度",
+        "category": "Cursor"
+      }
+    ]
+  }
+}

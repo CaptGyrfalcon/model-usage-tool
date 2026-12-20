@@ -1,6 +1,7 @@
 const { createHash } = require("node:crypto");
 
 const CURSOR_EVENT_KEY_PREFIX = "cursor:v2:";
+const codexOrigins = Object.freeze({ speed: "模型测速", scheduler: "测速调度", hub: "CLI Hub", cli: "临时 CLI" });
 
 function cursorIdentityParts(event) {
   return [
@@ -28,6 +29,7 @@ function cursorEventKeyFromLegacy(legacyKey) {
 }
 
 module.exports = {
+  codexOrigins,
   CURSOR_EVENT_KEY_PREFIX,
   cursorEventKey,
   cursorEventKeyFromLegacy,

@@ -1,4 +1,5 @@
 const { parentPort } = require("node:worker_threads");
+if (process.env.WIDGET_CPU_PROFILE_DIR) require('../scripts/worker-cpu-profile.cjs');
 const { APP_DIR, currentCursorAccountKey, fetchSnapshot, getModelUsage, getTrendUsage, getQuotaTimeline, queryUsageEvents, getPricingCatalog } = require("./lib.cjs");
 const path = require('node:path');
 const { SnapshotCache, accountContext } = require('./snapshot-cache.cjs');
@@ -23,6 +24,7 @@ function ensureParameterSampler() {
 }
 
 parentPort.on("message", async ({ id, task, payload } = {}) => {
+  if (!task) return; // Native Kimi renewal replies are handled by its broker.
   try {
     let data;
     if (task === "verification") {
@@ -55,6 +57,7 @@ parentPort.on("message", async ({ id, task, payload } = {}) => {
         publish: (data, phase) => parentPort.postMessage({ id, progress: true, data, phase }),
         invalidate: () => parentPort.postMessage({ id, progress: true, data: null, phase: 'account-change' }),
         save: (data, context) => snapshotCache.save(data, context),
+        retryOnAccountChange: 1,
       });
     } else if (task === "get-receipt") {
       data = require("./receipt.cjs").getReceipt(getHistory(), payload);

@@ -3,6 +3,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { createHash } = require("node:crypto");
+const { modelForEvent } = require("./codex-accounting.cjs");
 
 function codexHomePath() {
   return process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -24,11 +25,7 @@ function number(value) {
 }
 
 function codexPlanName(planType) {
-  const plan = String(planType || "").trim().toLowerCase();
-  if (!plan) return "Codex";
-  if (plan === "prolite") return "Pro 5×";
-  if (plan === "pro") return "Pro 20×";
-  return plan[0].toUpperCase() + plan.slice(1);
+  return require("./codex-accounting.cjs").planName(planType);
 }
 
 const CODEX_EVENT_KEY_PREFIX = "codex:v2:";
@@ -143,7 +140,26 @@ function rateLimitFromResponseHeaders(body, timestampSeconds) {
   };
 }
 
-function mergeRateLimitSnapshots(snapshots, maxAgeMs = 8 * 86_400_000) {
+const RATE_HISTORY_MS = 8 * 86_400_000;
+
+function usableWindow(snapshot, window) {
+  return !window.resetsAt || snapshot.samples.some(s => s.slot === window.slot && s.quality === "valid");
+}
+
+function hasUsableWindow(snapshot) {
+  return !snapshot.quality && snapshot.windows.some(window => usableWindow(snapshot, window));
+}
+
+// Older persisted observations still participate in conflict detection and
+// in fallback after invalidating newer readings. Keep only their index here.
+class StoredObservation {
+  constructor(snapshot) {
+    this.timestamp = snapshot.timestamp;
+    this.usable = hasUsableWindow(snapshot);
+  }
+}
+
+function mergeRateLimitSnapshots(snapshots, maxAgeMs = RATE_HISTORY_MS) {
   const ordered = snapshots
     .filter(Boolean)
     .sort((a, b) => Number(b.timestamp) - Number(a.timestamp));
@@ -223,6 +239,7 @@ class CodexUsageScanner {
     this.excludedQuotaSamples = [];
     this.fullHistory = fullHistory;
     this.sessionSnapshots = new Map();
+    this.dirtySessionSnapshots = new Set();
     this.timestampGroups = new Map();
     this.scanErrors = [];
     this.logCursors = new Map();
@@ -383,12 +400,25 @@ class CodexUsageScanner {
     // Recompute from qualified original observations, never from a synthesized
     // snapshot whose windows may have come from different observation times.
     if (this.sessionRatesDirty) {
-      const qualified = [...this.sessionSnapshots.values()].map(snapshot => ({ ...snapshot,
-        windows: snapshot.quality ? [] : snapshot.windows.filter(w => !w.resetsAt
-          || snapshot.samples.some(s => s.slot === w.slot && s.quality === "valid")).map(w => ({
+      // The merge horizon is relative to the newest *qualified* observation,
+      // even when the entire history is old or the newest record conflicts.
+      let newest = -Infinity;
+      for (const item of this.sessionSnapshots.values()) {
+        if (item.timestamp > newest && (item instanceof StoredObservation ? item.usable : hasUsableWindow(item))) {
+          newest = item.timestamp;
+        }
+      }
+      const qualified = [];
+      for (const [key, item] of this.sessionSnapshots) {
+        if (newest === -Infinity || item.timestamp < newest - RATE_HISTORY_MS) continue;
+        if (item instanceof StoredObservation && !item.usable) continue;
+        const snapshot = this.sessionSnapshot(key);
+        if (snapshot.quality) continue;
+        const windows = snapshot.windows.filter(w => usableWindow(snapshot, w)).map(w => ({
           ...w, sampledAt: snapshot.timestamp, planType: snapshot.planType,
-        })),
-      })).filter(snapshot => snapshot.windows.length);
+        }));
+        if (windows.length) qualified.push({ ...snapshot, windows });
+      }
       this.sessionRateLimit = mergeRateLimitSnapshots(qualified);
       this.sessionRatesDirty = false;
     }
@@ -428,18 +458,41 @@ class CodexUsageScanner {
     }
   }
 
+  sessionSnapshot(key) {
+    const item = this.sessionSnapshots.get(key);
+    if (!(item instanceof StoredObservation)) return item;
+    const snapshot = this.loadSessionSnapshot(key);
+    this.sessionSnapshots.set(key, snapshot);
+    return snapshot;
+  }
+
+  // Most timestamps have one observation. Allocate a set only on collision.
+  indexSessionSnapshot(snapshot) {
+    const groupKey = `${snapshot.sessionId}:${snapshot.timestamp}`;
+    const previous = this.timestampGroups.get(groupKey);
+    if (previous == null || previous === snapshot.recordKey) {
+      this.timestampGroups.set(groupKey, snapshot.recordKey);
+      return null;
+    }
+    const keys = previous instanceof Set ? previous : new Set([previous]);
+    keys.add(snapshot.recordKey);
+    this.timestampGroups.set(groupKey, keys);
+    return keys;
+  }
+
   collectSessionSnapshot(snapshot) {
     this.checkpointRevision++;
+    this.dirtySessionSnapshots.add(snapshot.recordKey);
     this.sessionRatesDirty = true;
-    const groupKey = `${snapshot.sessionId}:${snapshot.timestamp}`;
-    const group = this.timestampGroups.get(groupKey) || new Map();
-    group.set(snapshot.recordKey, snapshot);
-    this.timestampGroups.set(groupKey, group);
+    const keys = this.indexSessionSnapshot(snapshot);
     this.collectQuotaSamples(snapshot);
     this.sessionSnapshots.set(snapshot.recordKey, snapshot);
-    if (new Set([...group.values()].map(s => s.recordFingerprint)).size > 1) {
+    if (!keys) return;
+    const group = [...keys].map(key => this.sessionSnapshot(key));
+    if (new Set(group.map(s => s.recordFingerprint)).size > 1) {
       // Invalidate earlier records too, including records saved on an earlier scan.
-      for (const item of group.values()) {
+      for (const item of group) {
+        this.dirtySessionSnapshots.add(item.recordKey);
         item.quality = "conflicting-timestamp";
         for (const sample of item.samples) {
           sample.quality = item.quality;
@@ -461,26 +514,33 @@ class CodexUsageScanner {
     for (const line of lines) this.parseLine(line, state, file, events);
   }
 
-  checkpoint() {
-    const maps = Object.fromEntries(['fileStates', 'tierTimelines', 'sessionSnapshots', 'logCursors', 'logSnapshots']
+  checkpoint({ omitSessionSnapshots = false } = {}) {
+    const maps = Object.fromEntries(['fileStates', 'tierTimelines', 'logCursors', 'logSnapshots']
       .map(key => [key, [...this[key]]]));
+    maps.sessionSnapshots = omitSessionSnapshots ? []
+      : Array.from(this.sessionSnapshots.keys(), key => [key, this.sessionSnapshot(key)]);
     return { ...maps, planType: this.planType, planTimestamp: this.planTimestamp, origins: [...this.origins] };
   }
 
   restore(saved) {
-    const keys = ['fileStates', 'tierTimelines', 'sessionSnapshots', 'logCursors', 'logSnapshots'];
+    const keys = ['fileStates', 'tierTimelines', 'logCursors', 'logSnapshots'];
     const maps = Object.fromEntries(keys.map(key => [key, new Map(saved[key])]));
     for (const state of maps.fileStates.values()) {
       if (!Number.isSafeInteger(state.offset) || state.offset < 0 || !state.identity || !state.boundary) throw new Error('Invalid checkpoint');
     }
     Object.assign(this, maps, { planType: saved.planType, planTimestamp: saved.planTimestamp ?? -Infinity,
       origins: new Set(saved.origins), sessionRatesDirty: true });
+    this.loadSessionSnapshot = saved.loadSessionSnapshot;
+    this.sessionSnapshots = new Map();
+    this.dirtySessionSnapshots = new Set();
     this.checkpointRevision++;
     this.timestampGroups = new Map();
-    for (const snapshot of this.sessionSnapshots.values()) {
-      const key = `${snapshot.sessionId}:${snapshot.timestamp}`;
-      if (!this.timestampGroups.has(key)) this.timestampGroups.set(key, new Map());
-      this.timestampGroups.get(key).set(snapshot.recordKey, snapshot);
+    const coldBefore = Date.now() - RATE_HISTORY_MS;
+    for (const [key, snapshot] of saved.sessionSnapshots || []) {
+      this.indexSessionSnapshot(snapshot);
+      this.sessionSnapshots.set(key, this.loadSessionSnapshot && snapshot.timestamp < coldBefore
+        ? new StoredObservation(snapshot) : snapshot);
+      if (!this.loadSessionSnapshot) this.dirtySessionSnapshots.add(key);
     }
   }
 
@@ -609,7 +669,7 @@ class CodexUsageScanner {
       legacyEventKeys: state.inheritedSessionId && state.inheritedSessionId !== sessionId
         ? [cumulativeEventKey(state.inheritedSessionId, payload.info?.total_token_usage)].filter(Boolean) : [],
       timestamp,
-      model: state.model || "unknown",
+      model: modelForEvent(state.model || "unknown", timestamp),
       effort: state.effort,
       fast: Boolean(serviceTier?.fast),
       fastKnown: Boolean(serviceTier),

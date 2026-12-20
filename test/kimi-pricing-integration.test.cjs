@@ -22,29 +22,33 @@ test('Kimi existing unpriced requests fill into the first snapshot overview, mod
     old.id = h.savePricingSnapshot(old);
     const rows = [
       { source: 'kimi', eventKey: 'kimi:priced', timestamp: now - 10, model: 'k3-256k', effort: 'max', input: 100, cacheRead: 200, output: 10, cacheWrite: 0, fastKnown: false },
-      { source: 'kimi', eventKey: 'kimi:unknown', timestamp: now - 20, model: 'kimi-for-coding', effort: 'max', input: 7, cacheRead: 0, output: 3, cacheWrite: 0, fastKnown: false },
-      { source: 'kimi', eventKey: 'kimi:k31', timestamp: now - 30, model: 'k3.1-pro', effort: 'max', input: 100, cacheRead: 200, output: 10, cacheWrite: 0, fastKnown: false },
+      { source: 'kimi', eventKey: 'kimi:unknown', timestamp: now - 20, model: 'kimi-k2.8', effort: 'max', input: 7, cacheRead: 0, output: 3, cacheWrite: 0, fastKnown: false },
+      { source: 'kimi', eventKey: 'kimi:k31', timestamp: now - 30, model: 'k3.1-pro-highspeed', effort: null, input: 100, cacheRead: 200, output: 10, cacheWrite: 0, fast: true, fastKnown: true },
     ];
     h.upsertEvents(rows.map(e => ({ ...e, ...priceEvent(e, old) })));
     const lib = require('../src/lib.cjs');
     const d = await lib.fetchSnapshot({ network: false });
     assert.equal(d.kimi.costs.month.pricedEvents, 2); assert.equal(d.kimi.costs.month.coveragePercent, 2 / 3 * 100);
-    assert.ok(Math.abs(d.kimi.costs.month.equivalentCostCents - .085) < 1e-10);
+    assert.ok(Math.abs(d.kimi.costs.month.equivalentCostCents - .115) < 1e-10);
     assert.equal(d.sources.kimi.costs.equivalentCostCents, d.kimi.costs.month.equivalentCostCents);
     assert.equal(d.combined.tokens.today.total, 630); assert.equal(d.kimi.requests.today, 3);
     assert.equal(d.modelUsage.sources.kimi.costCoveragePercent, 2 / 3 * 100);
-    assert.ok(Math.abs(d.modelUsage.sources.kimi.modelBreakdowns.coarse.reduce((n, row) => n + row.costCents, 0) - .085) < 1e-10);
+    assert.ok(Math.abs(d.modelUsage.sources.kimi.modelBreakdowns.coarse.reduce((n, row) => n + row.costCents, 0) - .115) < 1e-10);
     assert.equal(h.pricingSnapshot(old.id).modelsBySource.kimi, undefined);
     const saved = h.getEvents({ sources: 'kimi' });
     assert.ok(saved.every(e => e.costCents === null && e.quotaEquivalentCostCents === null));
     assert.notEqual(saved.find(e => e.model === 'k3-256k').pricingSnapshotId, old.id);
+    const highspeed = saved.find(e => e.eventKey === 'kimi:k31');
+    assert.equal(highspeed.effort, null); assert.ok(Math.abs(highspeed.equivalentCostCents - .064) < 1e-10);
     const trend = lib.getTrendUsage({ count: 1, unit: 'day' }, now, h).sources.kimi.trends.custom;
     assert.equal(trend.reduce((n, p) => n + p.total, 0), 630);
     const receipt = require('../src/receipt.cjs').getReceipt(h, { source: 'kimi', period: 'day', date: new Date(now).toLocaleDateString('en-CA') });
     assert.equal(receipt.rows.filter(r => r.unpriced === 0).length, 2);
     const filePath = path.join(dir, 'export.json');
     require('../src/event-export.cjs').exportUsageEvents(h, { source: 'kimi', kind: 'json', filePath });
-    const exported = fs.readFileSync(filePath, 'utf8'); assert.match(exported, /official-k3-api-equivalent/);
+    const exported = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    assert.equal(exported.find(row => row.model === 'k3-256k').equivalentCostCents, .051);
+    assert.equal(exported.find(row => row.model === 'k3.1-pro-highspeed').equivalentCostCents, .064);
     const repeat = await lib.fetchSnapshot({ network: false });
     assert.equal(repeat.kimi.costs.month.equivalentCostCents, d.kimi.costs.month.equivalentCostCents);
     assert.equal(repeat.combined.tokens.today.total, 630);

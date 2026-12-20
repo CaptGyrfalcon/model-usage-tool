@@ -144,6 +144,14 @@ test("API balance refresh persists samples, retains timestamp on failure, and is
   assert.equal(cached.sampledAt, now);
   assert.ok(!cached.error.includes(credential.secret));
   assert.equal(h.getBalanceSamples({ accountKey: result.accountKey, currency: "CNY", end: now + 2000 }).length, 1);
+  await fetchBalance(h, { now: now + 30_000, credential, fetchFn: async () => ({ ok: true, json: async () => body }) });
+  await fetchBalance(h, { now: now + 60_000, credential, fetchFn: async () => ({ ok: true, json: async () => body }) });
+  const plateau = h.getBalanceSamples({ accountKey: result.accountKey, currency: "CNY", end: now + 90_000 });
+  assert.deepEqual(plateau.map((sample) => sample.at), [now, now + 60_000]);
+  assert.ok(plateau.every((sample) => sample.balance === 42.1234));
+  const moved = { balance_infos: body.balance_infos.map((wallet) => wallet.currency === "CNY" ? { ...wallet, total_balance: "40", topped_up_balance: "34", granted_balance: "6" } : wallet) };
+  await fetchBalance(h, { now: now + 90_000, credential, fetchFn: async () => ({ ok: true, json: async () => moved }) });
+  assert.equal(h.getBalanceSamples({ accountKey: result.accountKey, currency: "CNY", end: now + 120_000 }).length, 3);
   const changed = await fetchBalance(h, { credential: { ...credential, secret: "other-account" }, fetchFn: fail });
   assert.equal(changed.cached, false);
   assert.deepEqual(changed.balances, []);

@@ -49,7 +49,7 @@ test("keeps the newest plan across session, archive, HTTP log and incremental sc
     let result = scanner.scan();
     assert.equal(result.planType, "prolite");
     assert.equal(result.rateLimit.planType, "prolite");
-    assert.equal(codexPlanName(result.planType), "Pro 5×");
+    assert.equal(codexPlanName(result.planType), "Pro 10×");
     assert.equal(scanner.scan().planType, "prolite");
 
     // Importing more old records must not downgrade the plan on a later refresh.
@@ -73,7 +73,11 @@ test("keeps the newest plan across session, archive, HTTP log and incremental sc
 });
 
 test("formats the new Pro tier while preserving other and unknown plan names", () => {
-  assert.equal(codexPlanName("prolite"), "Pro 5×");
+  assert.equal(codexPlanName("prolite"), "Pro 10×");
+  assert.equal(codexPlanName("pro5x"), "Pro 10×");
+  assert.equal(codexPlanName("pro500"), "Pro 50×");
+  assert.equal(codexPlanName("pro100"), "Pro 10×");
+  assert.equal(codexPlanName("pro200"), "Pro 20×");
   assert.equal(codexPlanName("plus"), "Plus");
   assert.equal(codexPlanName("pro"), "Pro 20×");
   assert.equal(codexPlanName("business"), "Business");

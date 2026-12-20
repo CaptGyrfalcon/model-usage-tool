@@ -1,3 +1,4 @@
+const zcodeUsage = require('./zcode.cjs');
 const fs = require("node:fs");
 const path = require("node:path");
 const { Worker } = require("node:worker_threads");
@@ -13,6 +14,8 @@ const { smartDockBounds, windowMetrics, windowModeOptions } = require("./window-
 const { alertLevel } = require("./quota-insights.cjs");
 const { createWindowDrag } = require("./window-drag.cjs");
 const { createTaskbarMeters, menuPopupAnchor } = require("./taskbar-meters.cjs");
+const { remaining: officialRemaining } = require("./renderer/official-quota.js");
+const { createAgentOverlayHost } = require("./agent-overlay-host.cjs");
 const { RefreshScheduler } = require("./refresh-scheduler.cjs");
 
 const MIN_INTERVAL = 15_000;
@@ -24,6 +27,9 @@ const SMART_DOCK_DURATION = 210;
 let win;
 let tray;
 let taskbarMeters;
+const agentOverlayHost = createAgentOverlayHost({
+  startOverlay: options => require("./agent-overlay.cjs").startAgentOverlay(options),
+});
 let pollTimer;
 let codexWatcher;
 let codexRefreshTimer;
@@ -60,10 +66,15 @@ const dataTasks = new Map();
 const quotaAlertState = new Map();
 const refreshScheduler = new RefreshScheduler({ run: performPull, interval: () => clampInterval(loadSettings().intervalMs) });
 
-if (!app.requestSingleInstanceLock()) {
+const workbenchPrimaryInstance=app.requestSingleInstanceLock();
+if (!workbenchPrimaryInstance) {
   app.quit();
 } else {
-  app.on("second-instance", () => showWindow());
+  app.on("second-instance", (_event, argv) => {
+    if (argv.includes('--quit-widget')) return quitApp();
+    if (argv.includes('--restart-widget')) { app.relaunch(); return quitApp(); }
+    if (!argv.includes("--workbench-provider")) showWindow();
+  });
 }
 
 function clampInterval(value) {
@@ -157,8 +168,18 @@ function createDataWorker() {
   // Windows' own AppData location, independent of a launcher's APPDATA.
   process.env.WIDGET_SYSTEM_APPDATA ||= app.getPath("appData");
   const worker = new Worker(path.join(__dirname, "data-worker.cjs"));
+  const kimiRenewal = new AbortController();
+  worker.once('exit', () => kimiRenewal.abort());
   dataWorker = worker;
-  worker.on("message", ({ id, ok, data, error, stack, progress, phase }) => {
+  worker.on("message", (message) => {
+    if (message.kind === 'kimi-usage-request') {
+      const reply = value => { if (worker.threadId !== -1) worker.postMessage({ kind: 'kimi-usage-result', requestId: message.requestId, ...value }); };
+      if (message.file !== kimiUsage.credentialsFile()) { reply({ ok: false }); return; }
+      require('./kimi-login.cjs').readOfficialUsage({ file: message.file, signal: kimiRenewal.signal })
+        .then(payload => reply({ ok: true, payload }), () => reply({ ok: false })).catch(() => {});
+      return;
+    }
+    const { id, ok, data, error, stack, progress, phase } = message;
     const pending = dataTasks.get(id);
     if (!pending) return;
     if (progress) {
@@ -256,6 +277,8 @@ function trayMenu() {
     { label: "副屏任务栏也显示", type: "checkbox", checked: settings.taskbarMetersSecondary !== false,
       enabled: settings.taskbarMeters !== false,
       click: (item) => applySettings({ taskbarMetersSecondary: item.checked }) },
+    { label: "Agent 窗口额度贴片", type: "checkbox", checked: settings.agentOverlay !== false,
+      click: (item) => applySettings({ agentOverlay: item.checked }) },
     {
       label: "全屏仪表盘",
       type: "checkbox",
@@ -324,21 +347,30 @@ function updateTray() {
   if (latest.data) {
     const d = latest.data;
     const parts = ["AI 用量"];
+    const now = Date.now();
+    const quotaText = (pool, digits = 0) => {
+      const remaining = officialRemaining(pool, now);
+      return remaining == null ? "—" : `${remaining.toFixed(digits)}%`;
+    };
     if (d.cursorModels) {
-      const pool = d.cursorModels;
-      const remaining = pool.expired || (pool.resetsAt && pool.resetsAt <= Date.now()) || pool.percentRemaining == null
-        ? "—" : `${Math.max(0, pool.percentRemaining).toFixed(2)}%`;
-      parts.push(`${d.subscriptionKind === "x-subscription" ? "X 共享周" : "Cursor"} ${remaining}`);
+      parts.push(`${d.subscriptionKind === "x-subscription" ? "X 共享周" : "Cursor"} ${quotaText(d.cursorModels, 2)}`);
     }
-    if (d.otherModels) parts.push(`其他模型 ${Math.max(0, d.otherModels.percentRemaining).toFixed(2)}%`);
-    if (d.codex?.quota?.primary) parts.push(`Codex ${Math.max(0, d.codex.quota.primary.percentRemaining).toFixed(0)}%`);
+    if (d.otherModels) parts.push(`其他模型 ${quotaText(d.otherModels, 2)}`);
+    if (d.codex?.quota?.primary) parts.push(`Codex ${quotaText(d.codex.quota.primary)}`);
     const claudeShort = d.claude?.quota?.primary;
-    if (claudeShort) parts.push(`Claude ${Math.max(0, claudeShort.percentRemaining).toFixed(0)}%`);
-    else if (d.claude) parts.push(`Claude Code 今日 $${(Number(d.claude.costs?.today?.equivalentCostCents || 0) / 100).toFixed(2)}`);
+    const claudeToday = d.claude?.costs?.today;
+    if (claudeShort) parts.push(`Claude ${quotaText(claudeShort)}`);
+    else if (claudeToday?.pricedEvents > 0) parts.push(`Claude Code 今日 API $${(claudeToday.equivalentCostCents / 100).toFixed(2)}`);
     const wallet = d.deepseek?.balance?.balances?.[0];
     if (wallet) parts.push(`DeepSeek ${wallet.currency === "CNY" ? "¥" : "$"}${wallet.total.toFixed(2)}${d.deepseek.balance.cached ? "（缓存）" : ""}`);
-    for (const w of d.kimi?.quota?.windows || []) parts.push(`Kimi Code ${w.name} ${w.expired ? "待更新" : `${w.percentRemaining.toFixed(0)}%`}${d.kimi.subscription?.cached ? "（缓存）" : ""}`);
-    for (const w of d.devin?.quota?.windows || []) parts.push(`Devin ${w.name} ${w.expired ? "待更新" : `${w.percentRemaining.toFixed(0)}%`}${d.devin.subscription?.cached ? "（缓存）" : ""}`);
+    const providers = { kimi: "Kimi Code", antigravity: "Antigravity", zcode: "ZCode", devin: "Devin" };
+    for (const [source, name] of Object.entries(providers)) {
+      for (const window of d[source]?.quota?.windows || []) {
+        const value = window.notStarted ? "未生效" : window.expired ? "待更新" : quotaText(window);
+        const cached = d[source].subscription?.cached || window.cached ? "（缓存）" : "";
+        parts.push(`${name} ${window.name} ${value}${cached}`);
+      }
+    }
     tray.setToolTip(parts.join(" · "));
   } else if (latest.error) {
     tray.setToolTip(`Cursor 额度 · ${latest.error}`);
@@ -385,7 +417,7 @@ function createWindow() {
   win.setAlwaysOnTop(mode.alwaysOnTop, "floating");
   win.setOpacity(Math.min(1, Math.max(0.65, settings.opacity ?? 0.96)));
   win.loadFile(path.join(__dirname, "renderer", "index.html"));
-  win.once("ready-to-show", () => showWindow());
+  win.once("ready-to-show", () => { if (!process.argv.includes("--workbench-provider")) showWindow(); });
   win.on("move", () => broadcastWindowMotion(false));
   win.on("moved", () => {
     if (fullscreenMorph || fullscreenTransition) return;
@@ -749,6 +781,7 @@ function applySettings(partial) {
   if ("compact" in clean || "orbMode" in clean || "orbDisplayMode" in clean || "orbPoolCombined" in clean) applyWindowMode(next);
   if ("openAtLogin" in clean) app.setLoginItemSettings({ openAtLogin: Boolean(next.openAtLogin) });
   if ("intervalMs" in clean) startPoll();
+  if ("agentOverlay" in clean) agentOverlayHost.sync(next);
   if (win) win.webContents.send("settings", next);
   updateTray();
   return next;
@@ -814,6 +847,11 @@ function startClaudeWatch() {
     ...claudeProjectDirs().map((dir) => [dir, true, (name) => name.endsWith(".jsonl"), "claude"]),
     // The desktop app rewrites its plan usage samples every 15 minutes.
     [claudeAppDataDir(), false, (name) => name === "plan-usage-history.json", "claude"],
+    [require('./antigravity-usage.cjs').conversationsPath(), false, name => /\.db(?:-wal)?$/.test(name), 'antigravity'],
+    [path.join(require('./antigravity.cjs').homePath(), 'daemon'), false, name => /^hub_\d+\.json$/.test(name), 'antigravity'],
+    [require('./antigravity.cjs').appDataPath(), false, name => ['app_storage.json', 'credential-user-scope'].includes(name), 'antigravity'],
+    [path.dirname(zcodeUsage.credentialsFile()), false, () => true, "zcode"],
+    [path.dirname(zcodeUsage.sessionsFile()), false, name => name === path.basename(zcodeUsage.sessionsFile()) || name === `${path.basename(zcodeUsage.sessionsFile())}-wal`, "zcode"],
     [path.dirname(kimiUsage.credentialsFile()), false, () => true, "kimi"],
     [kimiUsage.sessionsDir(), true, (name) => name.endsWith("wire.jsonl"), "kimi"],
     [path.dirname(devinCredentialsFile()), false, (name) => name === path.basename(devinCredentialsFile()), "devin"],
@@ -841,6 +879,7 @@ function startClaudeWatch() {
 }
 
 app.whenReady().then(() => {
+  if (!workbenchPrimaryInstance) return;
   app.setAppUserModelId("com.captgyrfalcon.cursor-usage-widget");
   createTray();
   createWindow();
@@ -850,8 +889,11 @@ app.whenReady().then(() => {
     onStatus: state => console.info('Taskbar host:', JSON.stringify(state)) });
   registerGlobalShortcuts();
   createDataWorker();
+  // WORKBENCH_USAGE_PROVIDER: serve existing native data without window commands.
+  require("./workbench-provider.cjs").startWorkbenchProvider({directory:app.getPath("userData"),getSnapshot:()=>latest,runTask:runDataTask,livePoints:require("./quota-timeline.cjs").livePointsFromSnapshot}).then(provider=>app.once("before-quit",()=>provider.close())).catch(()=>console.error("Workbench usage provider unavailable"));
   app.setLoginItemSettings({ openAtLogin: Boolean(loadSettings().openAtLogin) });
   startPoll();
+  agentOverlayHost.sync(loadSettings());
   startCodexWatch();
   startClaudeWatch();
   pull();
@@ -866,6 +908,7 @@ app.on("before-quit", () => {
   isQuitting = true;
   refreshScheduler.dispose();
   taskbarMeters?.dispose();
+  agentOverlayHost.dispose();
   clearInterval(pollTimer);
   clearTimeout(codexRefreshTimer);
   try { codexWatcher?.close(); } catch {}
@@ -923,7 +966,7 @@ ipcMain.handle("export-usage-events", async (_event, payload) => {
   exporting = true;
   try {
     const kind = payload.kind;
-    const source = ["cursor", "codex", "claude", "deepseek", "devin", "kimi"].includes(payload.source) ? payload.source : "all";
+    const source = ["cursor", "codex", "claude", "deepseek", "devin", "kimi", "zcode", "antigravity"].includes(payload.source) ? payload.source : "all";
     const query = String(payload.query || "");
     const stamp = new Date().toISOString().slice(0, 19).replaceAll(":", "-");
     const result = await dialog.showSaveDialog(win, {

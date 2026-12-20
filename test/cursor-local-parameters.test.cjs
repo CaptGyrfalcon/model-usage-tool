@@ -4,7 +4,7 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const { DatabaseSync } = require('node:sqlite');
 const { UsageHistory } = require('../src/history.cjs');
 const { builtInSnapshot, priceEvent } = require('../src/pricing.cjs');
-const { ParameterObserver, selection, readFrame, evidenceForEvent, enrichEvent } = require('../src/cursor-local-parameters.cjs');
+const { ParameterObserver, selection, readFrame, createFrameReader, evidenceForEvent, enrichEvent } = require('../src/cursor-local-parameters.cjs');
 const config = (fast='true',model='grok-4.7') => ({selectedModels:[{modelId:model,parameters:[
   {id:'fast',value:fast},{id:'reasoning_effort',value:'high'},{id:'context',value:'256k'}]}]});
 function setup(t) {
@@ -254,4 +254,29 @@ test('local reader exposes only whitelisted metadata and hashed identity, no cre
   const frame=readFrame(100500,file);assert.equal(frame.composers[0].bubbles.length,1);
   assert.equal(frame.composers[0].parameters.fast,true);assert.doesNotMatch(JSON.stringify(frame),/private-|header\.|dialogue|secret/);
   assert.equal(frame.composers[0].generationKey,frame.composers[0].bubbles[0].requestKey);
+
+  const writer = new DatabaseSync(file);
+  writer.exec('PRAGMA journal_mode=WAL');
+  const reader = createFrameReader(file);
+  try {
+    const before = reader.read(100000);
+    assert.equal(before.composers[0].bubbles.length, 0);
+    assert.equal(reader.read(100200), before);
+    const current = reader.read(100250);
+    assert.deepEqual(current, frame);
+    assert.equal(reader.read(100750), current);
+    const update = writer.prepare('UPDATE ItemTable SET value=?');
+    update.run(`header.${Buffer.from(JSON.stringify({sub:'auth0|other'})).toString('base64url')}.token`);
+    const switched = reader.read(101000);
+    assert.notEqual(switched.account, current.account);
+    assert.notEqual(switched.composers[0].generationKey, current.composers[0].generationKey);
+    assert.equal(writer.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get().busy, 0);
+    assert.equal(reader.read(1900000).composers[0].bubbles.length, 1);
+    assert.equal(reader.read(1900001).composers[0].bubbles.length, 0);
+    assert.equal(reader.read(101500).composers[0].bubbles.length, 1);
+    update.run('invalid');
+    assert.throws(() => reader.read(102000), /采样暂不可用/);
+    update.run(token);
+    assert.deepEqual(reader.read(102500), frame);
+  } finally { reader.close(); writer.close(); }
 });

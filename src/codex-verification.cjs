@@ -69,7 +69,7 @@ class Verification {
     if (!this.identity) return;
     const key=this.identity();
     if (key && this.state.accountKey===key) return;
-    delete this.state.lastSuccess; delete this.state.lastAttempt;
+    delete this.state.lastSuccess; delete this.state.lastAttempt; delete this.state.lastChangedAt;
     this.state.accountKey=key; this.lastPollStartedAt=null;
   }
   save() {fs.mkdirSync(this.dir,{recursive:true});const temp=this.statePath+".tmp";fs.writeFileSync(temp,JSON.stringify(this.state));fs.renameSync(temp,this.statePath);}
@@ -89,7 +89,26 @@ class Verification {
       record.previousSuccessfulResponseAt=this.state.lastSuccess?.responseReceivedAt ?? null;
       record.accountingVersion=accounting.VERSION;this.append({type:"sample",...record});
       this.state.lastAttempt=record;
-      if(record.ok)this.state.lastSuccess=record;
+      if(record.ok){
+        const prevSnap=this.state.lastSuccess?.snapshots?.find(s=>s.limitId==="codex");
+        const nextSnap=record.snapshots?.find(s=>s.limitId==="codex");
+        if(nextSnap){
+          const prevList=[prevSnap?.primary,prevSnap?.secondary].filter(Boolean);
+          const changed=this.state.lastChangedAt={...(this.state.lastChangedAt||{})};
+          for(const slot of ["primary","secondary"]){
+            const w=nextSnap[slot]; if(!w)continue;
+            const key=String(w.windowDurationMins);
+            const prevW=prevList.find(p=>p.windowDurationMins===w.windowDurationMins);
+            if((!prevW && w.usedPercent>0)
+              || (prevW && !Number.isFinite(changed[key]) && w.usedPercent>0)
+              || (prevW && (Math.abs(w.usedPercent-prevW.usedPercent)>=0.001
+                || (w.resetsAt!=null && prevW.resetsAt!=null && Math.abs(w.resetsAt-prevW.resetsAt)>60 && (w.usedPercent>0 || prevW.usedPercent>0))))){
+              changed[key]=record.responseReceivedAt;
+            }
+          }
+        }
+        this.state.lastSuccess=record;
+      }
       this.save();return this.status();
     })().finally(()=>{this.pending=null;});
     return this.pending;
@@ -136,7 +155,7 @@ class Verification {
     const changes=weekly.slice(1).flatMap((w,i)=>w.usedPercent===weekly[i].usedPercent && w.resetsAt===weekly[i].resetsAt && w.planType===weekly[i].planType?[]:[{previous:weekly[i],next:w,
       resetOrPlanChanged:w.resetsAt!==weekly[i].resetsAt || w.planType!==weekly[i].planType,
       usedPercentDelta:w.usedPercent-weekly[i].usedPercent}]);
-    return {schemaVersion:1,exportedAt:Date.now(),experiment:exp||null,accounting:{version:accounting.VERSION,rates:accounting.RATES,reviewPerTurnUSD:.01,plusWeeklyUSD:100,pro5xWeeklyUSD:500},
+    return {schemaVersion:1,exportedAt:Date.now(),experiment:exp||null,accounting:{version:accounting.VERSION,rates:accounting.RATES,reviewPerTurnUSD:.01,plusWeeklyUSD:100,pro10xWeeklyUSD:1000,pro10xWeeklyUSDBefore:500,pro20xWeeklyUSD:2000,pro50xWeeklyUSD:5000,pro50xWeeklyUSDBefore:2500,proQuotaDoubledAt:accounting.PRO_QUOTA_DOUBLED_AT},
       samples,events,summary:{models,unknownFast,reviewTurns,unpriced,failedQueries:samples.filter(s=>!s.ok).length,weeklyChanges:changes},
       note:"保留两侧120秒用量；整数余额、非实时结算。检查模型混用、未知Fast、跨重置和未完请求；不要把缓存快照混入独立查询。"};
   }
@@ -147,11 +166,12 @@ class Verification {
     const s=r.snapshots.find(s=>s.limitId==="codex");if(!s)return null;
     const windows=["primary","secondary"].flatMap(slot=>s[slot]?[{slot,usedPercent:s[slot].usedPercent,
       percentRemaining:Math.max(0,100-s[slot].usedPercent),windowMinutes:s[slot].windowDurationMins,
-      resetsAt:s[slot].resetsAt==null?null:s[slot].resetsAt*1000,sampledAt:r.responseReceivedAt,planType:s.planType}]:[]);
+      resetsAt:s[slot].resetsAt==null?null:s[slot].resetsAt*1000,sampledAt:r.responseReceivedAt,
+      lastChangedAt:this.state.lastChangedAt?.[String(s[slot].windowDurationMins)] ?? null,planType:s.planType}]:[]);
     return {timestamp:r.responseReceivedAt,planType:s.planType,windows,origin:r.origin,shortLimit:windows.some(w=>w.windowMinutes===300)?"present":"absent"};
   }
 }
 let singleton;
 function getVerification(){return singleton ||= new Verification(APP_DIR,queryAccount,Date.now,
-  () => require('./snapshot-cache.cjs').credentialFile(path.join(require('./codex.cjs').codexHomePath(),'auth.json')));}
+  () => require('./snapshot-cache.cjs').codexAccountIdentity(path.join(require('./codex.cjs').codexHomePath(),'auth.json')));}
 module.exports={queryAccount,cleanSnapshot,Verification,getVerification};

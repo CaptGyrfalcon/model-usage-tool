@@ -3,7 +3,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const root = path.join(__dirname, '..');
 const framework = path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET/Framework64/v4.0.30319');
-const output = path.join(root, 'out/native');
+const output = process.env.WIDGET_TEST_OUTPUT || path.join(root, 'out/native');
 fs.mkdirSync(output, { recursive: true });
 const exe = path.join(output, 'taskbar-checks.exe');
 const refs = ['System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'WPF/WindowsBase.dll', 'WPF/UIAutomationClient.dll', 'WPF/UIAutomationTypes.dll'];

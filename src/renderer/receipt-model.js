@@ -29,6 +29,12 @@
   }
   const providerNames = { openai: "OpenAI", anthropic: "Anthropic", cursor: "Cursor", grok: "xAI", zai: "Z.ai",
     gemini: "Google", gemma: "Google", deepseek: "DeepSeek", devin: "Cognition", qwen: "Alibaba", mistral: "Mistral", meta: "Meta", minimax: "MiniMax", moonshot: "Moonshot", kimi: "Kimi" };
+  function providerGroup(model) {
+    const brand = provider(model);
+    if (brand === "gemini" || brand === "gemma") return { key: "google", label: providerNames.gemini, brand: "gemini" };
+    if (brand === "kimi" || brand === "moonshot") return { key: "moonshot", label: providerNames.moonshot, brand: "kimi" };
+    return { key: brand || "unknown", label: providerNames[brand] || "未知供应商", brand };
+  }
   const effortOrder = ["ultra", "max", "xhigh", "high", "medium", "low", "minimal", "none", "unknown"];
   const tierOrder = { astra: 0, sol: 1, terra: 2, luna: 3, opus: 0, sonnet: 1, haiku: 2,
     ultra: 0, pro: 1, flash: 2, lite: 3, large: 0, medium: 1, small: 2, mini: 3, nano: 4 };
@@ -106,5 +112,5 @@
   function detailRows(rows) {
     return rows.filter((row) => ModelDisplay.descriptor(row.model).name !== "未知模型");
   }
-  return { defaults, range, build, provider, detailRows };
+  return { defaults, range, build, provider, providerGroup, detailRows, compareModels };
 });

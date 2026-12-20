@@ -567,6 +567,69 @@ test("backs up and removes duplicate Codex cumulative broadcasts", () => {
   }
 });
 
+test("codex observations use the same quiet interval and compaction keeps changes", () => {
+  class QuietHistory extends UsageHistory { migrateLegacyHistory() {} }
+  const history = new QuietHistory(":memory:");
+  try {
+    history.saveCache("codex-provenance-samples-v1", { at: 1 });
+    const weekly = { source: "codex", pool: "primary-10080", usedPercent: 40, windowMinutes: 10080, resetsAt: 20_000_000, planType: "plus", origin: "session", quality: "valid" };
+    const at = 1_000_000;
+    history.saveQuotaSample({ ...weekly, timestamp: at, sampleKey: "week:1" });
+    history.saveQuotaSample({ ...weekly, timestamp: at + 60_000, sampleKey: "week:2" });
+    history.saveQuotaSample({ ...weekly, timestamp: at + 20 * 60_000, sampleKey: "week:3" });
+    assert.deepEqual(history.getQuotaSamples({ source: "codex" }).map((sample) => sample.sampleKey), ["week:1"]);
+    history.saveQuotaSample({ ...weekly, timestamp: at + 30 * 60_000, sampleKey: "week:4" });
+    history.saveQuotaSample({ ...weekly, timestamp: at + 31 * 60_000, usedPercent: 55, sampleKey: "week:5" });
+    history.saveQuotaSample({ ...weekly, timestamp: at + 32 * 60_000, usedPercent: 55, planType: "pro", sampleKey: "week:6" });
+    history.saveQuotaSample({ ...weekly, timestamp: at + 33 * 60_000, quality: "conflicting-timestamp", sampleKey: "week:7" });
+    history.saveQuotaSample({ ...weekly, timestamp: at + 34 * 60_000, quality: "outside-cycle", sampleKey: "week:8" });
+    assert.deepEqual(history.getQuotaSamples({ source: "codex" }).map((sample) => sample.sampleKey), ["week:1", "week:4", "week:5", "week:6"]);
+    assert.deepEqual(history.getQuotaSamples({ source: "codex", includeUnreliable: true }).map((sample) => sample.sampleKey),
+      ["week:1", "week:4", "week:5", "week:6", "week:7", "week:8"]);
+    history.saveQuotaSample({ ...weekly, timestamp: at, sampleKey: "week:1", originPath: "moved.jsonl", quality: "valid" });
+    assert.equal(history.getQuotaSamples({ source: "codex" })[0].originPath, "moved.jsonl");
+
+    const dense = { source: "cursor", pool: "cursor-models:account", usedPercent: 10, windowMinutes: 10080, resetsAt: 20_000_000, startsAt: 1 };
+    for (let step = 0; step < 6; step += 1) history.saveQuotaSample({ ...dense, timestamp: at + step * 60_000 });
+    history.saveQuotaSample({ ...dense, timestamp: at + 6 * 60_000, usedPercent: 11 });
+    history.db.prepare(`INSERT INTO quota_samples (source, pool, bucket, timestamp, used_percent, window_minutes, resets_at, starts_at)
+      VALUES ('cursor', 'cursor-models:account', ?, ?, 10, 10080, 20000000, 1)`).run(at + 60_000, at + 60_000);
+    history.db.prepare(`INSERT INTO codex_quota_observations (
+      sample_key, pool, timestamp, used_percent, window_minutes, resets_at, plan_type, origin, quality
+    ) VALUES ('week:dense', 'primary-10080', ?, 40, 10080, 20000000, 'plus', 'session', 'valid')`).run(at + 60_000);
+    history.upsertEvents([{ source: "codex", eventKey: "keep-me", timestamp: at, model: "gpt", input: 1, output: 1 }]);
+    const compacted = history.compactQuotaSamples();
+    assert.equal(compacted.events, 1);
+    assert.equal(compacted.observations.removed, 1);
+    assert.equal(compacted.samples.removed, 1);
+    assert.equal(history.getEvents({ sources: "codex" })[0].eventKey, "keep-me");
+    assert.deepEqual(history.getQuotaSamples({ source: "cursor" }).map((sample) => sample.timestamp), [at, at + 6 * 60_000]);
+    assert.equal(history.getQuotaSamples({ source: "codex", includeUnreliable: true }).length, 6);
+    const again = history.compactQuotaSamples();
+    assert.equal(again.observations.removed, 0);
+    assert.equal(again.samples.removed, 0);
+  } finally { history.close(); }
+});
+
+test("unchanged quota is stored less often and a real change is stored immediately", () => {
+  const history = new UsageHistory(":memory:");
+  try {
+    const pool = `zcode-bucket-${"a".repeat(24)}`;
+    const base = { source: "zcode", pool, usedPercent: 40, windowMinutes: 300, resetsAt: 10_000_000, startsAt: 1_000_000 };
+    const at = 1_000_000;
+    history.saveQuotaSample({ ...base, timestamp: at });
+    history.saveQuotaSample({ ...base, timestamp: at + 60_000 });
+    assert.equal(history.getQuotaSamples({ source: "zcode" }).length, 1);
+    history.saveQuotaSample({ ...base, timestamp: at + 5 * 60_000 });
+    assert.deepEqual(history.getQuotaSamples({ source: "zcode" }).map((sample) => sample.timestamp), [at, at + 5 * 60_000]);
+    history.saveQuotaSample({ ...base, timestamp: at + 5 * 60_000 + 10_000, usedPercent: 41 });
+    assert.equal(history.getQuotaSamples({ source: "zcode" }).at(-1).usedPercent, 41);
+    history.saveQuotaSample({ ...base, windowMinutes: 10_080, timestamp: at + 6 * 60_000, resetsAt: 20_000_000 });
+    history.saveQuotaSample({ ...base, windowMinutes: 10_080, timestamp: at + 20 * 60_000, resetsAt: 20_000_000 });
+    assert.equal(history.getQuotaSamples({ source: "zcode" }).filter((sample) => sample.windowMinutes === 10_080).length, 1);
+  } finally { history.close(); }
+});
+
 test("pages request history and lists quota samples", () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "usage-query-test-"));
   const history = new UsageHistory(path.join(temp, "history.sqlite"));

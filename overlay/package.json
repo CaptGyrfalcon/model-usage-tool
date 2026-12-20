@@ -1,0 +1,6 @@
+{
+  "name": "cursor-agent-overlay",
+  "private": true,
+  "license": "SEE LICENSE IN ../LICENSE",
+  "main": "../src/agent-overlay-main.cjs"
+}

@@ -8,24 +8,30 @@ const { scanClaudeUsage, commitClaudeScan } = require("./claude-code.cjs");
 const { scanDeepSeekUsage, commitDeepSeekScan, fetchBalance } = require("./deepseek.cjs");
 const { scanIncrementalDevinUsage, commitDevinScan, fetchSubscription } = require("./devin.cjs");
 const kimiUsage = require('./kimi.cjs');
+const zcodeUsage = require('./zcode.cjs');
+const antigravityUsage = require('./antigravity.cjs');
+const antigravityEvents = require('./antigravity-usage.cjs');
 const { historyCacheKey, uncoveredHarnessEvents } = require("./deepseek-history.cjs");
-const { buildBalanceTimeline } = require("./balance-timeline.cjs");
+const { buildBalanceTimeline, cyclesCovering } = require("./balance-timeline.cjs");
 const claudeQuota = require("./claude-quota.cjs");
 const { readStatusline } = require("./claude-statusline.cjs");
-const { refreshPricing, priceEvent, mergeFallbackCatalog } = require("./pricing.cjs");
+const { refreshPricing, priceEvent, mergeFallbackCatalog, officialApiCatalog } = require("./pricing.cjs");
 const { cursorEventKey } = require("./identity.cjs");
 const { buildQuotaInsights } = require("./quota-insights.cjs");
 const { estimateQuota } = require("./quota-estimate.cjs");
 const codexAccounting = require("./codex-accounting.cjs");
 const { getVerification } = require("./codex-verification.cjs");
 const { buildQuotaTimeline, isRetiredGeminiDesktopPool, livePointsFromSnapshot } = require("./quota-timeline.cjs");
-const { buildCodexMonthly, monthBounds, WEEK_MS } = require("./renderer/codex-monthly.js");
+const { computeQuotaLastChangedAt } = require("./taskbar-meters.cjs");
 const { flattenPricingSnapshot, summarizePricingSnapshot } = require("./pricing-table.cjs");
 const TrendRange = require("./renderer/trend-range.js");
+const ActivityCalendar = require("./renderer/activity-calendar.js");
 const ModelDisplay = require("./renderer/model-display.js");
 const cursorSubscription = require("./cursor-subscription.cjs");
 const cursorParameters = require('./cursor-local-parameters.cjs');
 const modelBreakdownCache = new (require("./immutable-aggregate-cache.cjs").ImmutableAggregateCache)();
+const modelDayCache = new (require('./immutable-aggregate-cache.cjs').ImmutableAggregateCache)(256, 400000);
+const trendCache = new (require('./immutable-aggregate-cache.cjs').ImmutableAggregateCache)(16, 240000);
 
 const APP_DIR = path.join(os.homedir(), "AppData", "Roaming", "cursor-usage-widget");
 const SETTINGS_PATH = path.join(APP_DIR, "settings.json");
@@ -62,8 +68,11 @@ const DEFAULT_SETTINGS = {
   y: null,
   openAtLogin: false,
   activeTab: "overview",
+  fullscreenLayout: "features",
+  fullscreenProvider: "all",
   modelRange: "month1",
   modelPrecision: "coarse",
+  modelProviderDimension: "model",
   modelView: "list",
   modelMetric: "total",
   trendRange: "day",
@@ -73,6 +82,8 @@ const DEFAULT_SETTINGS = {
   trendBreakdown: false,
   trendSpeedBreakdown: false,
   trendModelBreakdown: false,
+  heatModelSort: false,
+  heatDollar: false,
   dataSource: "all",
   quotaLevelPool: "cursor-models",
   balanceRange: "day",
@@ -86,6 +97,7 @@ const DEFAULT_SETTINGS = {
   alertThreshold: 20, // WIP: 提醒阈值有严重 bug，入口已关闭。
   taskbarMeters: true,
   taskbarMetersSecondary: true,
+  agentOverlay: true,
 };
 
 let usageEventCache = [];
@@ -162,7 +174,8 @@ function readCursorAuth() {
   let membership;
   let db;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    try { db.exec("PRAGMA busy_timeout = 1500;"); } catch {}
     const get = (key) => {
       const row = db.prepare("SELECT value FROM ItemTable WHERE key = ?").get(key);
       return row ? String(row.value) : null;
@@ -364,7 +377,7 @@ function eventCostCents(event) {
 
 function eventEquivalentCostCents(event) {
   const value = event.equivalentCostCents ?? event.tokenUsage?.totalCents ?? event.costCents ?? event.chargedCents;
-  return value == null ? 0 : num(value);
+  return value == null ? null : num(value);
 }
 
 function unallocatedEventCostCents(event) {
@@ -491,8 +504,11 @@ function daysLeft(endMs) {
   return Math.max(0, Math.ceil((endMs - Date.now()) / DAY_MS));
 }
 
+const modelDescriptorCache = new Map();
 function normalizeModelDescriptor(rawName) {
   const original = String(rawName || "unknown");
+  const cached = modelDescriptorCache.get(original);
+  if (cached) return { ...cached };
   let clean = original.replace(/^cursor-/i, "");
   const parts = clean.split("-").filter(Boolean);
   let fast = false;
@@ -506,21 +522,35 @@ function normalizeModelDescriptor(rawName) {
   if (parts.length && EFFORT_LEVELS.has(parts[parts.length - 1].toLowerCase())) effort = parts.pop().toLowerCase();
   const base = parts.join("-") || clean || "unknown";
   clean = base + (effort ? `-${effort}` : "") + (fast ? "-fast" : "");
-  return { original, clean, base, fast, effort };
+  const descriptor = { original, clean, base, fast, effort };
+  modelDescriptorCache.set(original, descriptor);
+  if (modelDescriptorCache.size > 512) modelDescriptorCache.delete(modelDescriptorCache.keys().next().value);
+  return { ...descriptor };
 }
 
-function modelLabel(descriptor, precision) {
-  return ModelDisplay.format(descriptor, { precision });
+// Group by the same base name that the UI shows. Keep the original identifier
+// for history, pool selection and pricing, which can distinguish these aliases.
+const usageModelCache = new Map();
+function usageModel(rawName) {
+  const original = String(rawName || "unknown");
+  const cached = usageModelCache.get(original);
+  if (cached) return cached;
+  const model = ModelDisplay.descriptor(original);
+  usageModelCache.set(original, model);
+  if (usageModelCache.size > 512) usageModelCache.delete(usageModelCache.keys().next().value);
+  return model;
 }
 
-function computeModelBreakdowns(events, autoBucketModels = []) {
+function groupModelEvents(events, autoBucketModels = []) {
   const grouped = { coarse: new Map(), speed: new Map(), exact: new Map() };
   const precisions = Object.entries(grouped);
   for (const event of events) {
-    const descriptor = normalizeModelDescriptor(event.model);
-    if (event.effort != null) descriptor.effort = String(event.effort);
-    if ("fast" in event) descriptor.fast = Boolean(event.fast);
-    descriptor.fastKnown = event.fastKnown !== false;
+    const model = usageModel(event.model);
+    const name = model.base;
+    const effort = String(event.effort || "").trim().toLowerCase() || model.effort || (model.thinking ? "thinking" : null);
+    const fast = "fast" in event ? Boolean(event.fast) : model.fast;
+    const fastKnown = event.fastKnown !== false;
+    const speed = fastKnown ? (fast ? "fast" : "standard") : "unknown";
     const tokens = eventTokens(event);
     const count = eventCount([event]);
     const reasoning = Math.max(0, num(event.reasoning));
@@ -528,25 +558,25 @@ function computeModelBreakdowns(events, autoBucketModels = []) {
     const unallocatedCostCents = unallocatedEventCostCents(event);
     for (const [precision, groups] of precisions) {
       const key = precision === "coarse"
-        ? descriptor.base
+        ? name
         : precision === "speed"
-          ? `${descriptor.base}|${descriptor.fastKnown ? (descriptor.fast ? "fast" : "standard") : "unknown"}`
-          : `${descriptor.base}|${descriptor.effort || "default"}|${descriptor.fastKnown ? (descriptor.fast ? "fast" : "standard") : "unknown"}`;
+          ? `${name}|${speed}`
+          : `${name}|${effort || ""}|${speed}`;
       if (!groups.has(key)) {
         groups.set(key, {
           key,
-          name: descriptor.base,
-          label: modelLabel(descriptor, precision),
-          fast: descriptor.fast,
-          fastKnown: descriptor.fastKnown,
-          effort: descriptor.effort,
+          name,
+          label: ModelDisplay.format({ name, effort, fast, fastKnown }, { precision }),
+          fast,
+          fastKnown,
+          effort,
           count: 0,
           reasoning: 0,
-          costCents: 0,
-          inputCostCents: 0,
-          cacheReadCostCents: 0,
-          cacheWriteCostCents: 0,
-          outputCostCents: 0,
+          costCents: null,
+          inputCostCents: null,
+          cacheReadCostCents: null,
+          cacheWriteCostCents: null,
+          outputCostCents: null,
           unallocatedCostCents: 0,
           tokens: emptyTokens(),
           cursor: isCursorModel(event.model, autoBucketModels),
@@ -555,23 +585,58 @@ function computeModelBreakdowns(events, autoBucketModels = []) {
       const group = groups.get(key);
       group.count += count;
       group.reasoning += reasoning;
-      group.costCents += costCents;
-      group.inputCostCents += num(event.inputCostCents);
-      group.cacheReadCostCents += num(event.cacheReadCostCents);
-      group.cacheWriteCostCents += num(event.cacheWriteCostCents);
-      group.outputCostCents += num(event.outputCostCents);
+      if (costCents != null) group.costCents = (group.costCents ?? 0) + costCents;
+      for (const field of MODEL_COMPONENT_COSTS) {
+        if (event[field] != null) group[field] = (group[field] ?? 0) + num(event[field]);
+      }
       group.unallocatedCostCents += unallocatedCostCents;
       group.tokens = addTokens(group.tokens, tokens);
     }
   }
+  return grouped;
+}
+
+function finishModelBreakdowns(grouped) {
   return Object.fromEntries(Object.entries(grouped).map(([precision, groups]) => [precision, [...groups.values()]
     .map((group) => ({ ...group, ...decorateTokens(group.tokens), tokens: undefined }))
     .sort((a, b) => b.total - a.total || b.effective - a.effective || b.costCents - a.costCents)]));
 }
 
+const MODEL_COMPONENT_COSTS = ['inputCostCents', 'cacheReadCostCents', 'cacheWriteCostCents', 'outputCostCents'];
+const MODEL_SUM_FIELDS = ['count', 'reasoning', 'costCents', ...MODEL_COMPONENT_COSTS, 'unallocatedCostCents'];
+
+function mergeModelGroups(grouped, part) {
+  for (const precision of Object.keys(grouped)) for (const [key, item] of part[precision]) {
+    const group = grouped[precision].get(key);
+    // Never mutate a cached day. addTokens also returns a new object.
+    if (!group) grouped[precision].set(key, { ...item });
+    else {
+      for (const field of MODEL_SUM_FIELDS) {
+        if (item[field] != null) group[field] = (group[field] ?? 0) + item[field];
+      }
+      group.tokens = addTokens(group.tokens, item.tokens);
+    }
+  }
+}
+
 function buildModelBreakdowns(events, autoBucketModels = []) {
-  return modelBreakdownCache.get(JSON.stringify(autoBucketModels), events,
-    () => computeModelBreakdowns(events, autoBucketModels));
+  const options = JSON.stringify(autoBucketModels);
+  return modelBreakdownCache.get(options, events, () => {
+    if (events.length < 1024) return finishModelBreakdowns(groupModelEvents(events, autoBucketModels));
+    const grouped = { coarse: new Map(), speed: new Map(), exact: new Map() };
+    // Contiguous day runs preserve caller order, including unsorted exports.
+    // Only the run containing changed immutable rows needs regrouping.
+    for (let from = 0; from < events.length;) {
+      const day = Math.floor(Number(events[from].timestamp) / DAY_MS);
+      let to = from + 1;
+      while (to < events.length && Object.is(Math.floor(Number(events[to].timestamp) / DAY_MS), day)) to++;
+      const rows = events.slice(from, to);
+      const part = modelDayCache.get(`${options}:${day}`, rows, () => groupModelEvents(rows, autoBucketModels));
+      mergeModelGroups(grouped, part);
+      from = to;
+    }
+    return finishModelBreakdowns(grouped);
+  });
 }
 
 function addLocalDays(timestamp, days) {
@@ -619,7 +684,7 @@ function eventSpeedKey(event) {
 }
 
 function addTrendSlice(target, tokens, event) {
-  const cost = eventEquivalentCostCents(event);
+  const cost = eventEquivalentCostCents(event) ?? 0;
   target.input += tokens.input;
   target.output += tokens.output;
   target.cacheRead += tokens.cacheRead;
@@ -653,6 +718,7 @@ function buildTrendSeries(events, range, now = Date.now()) {
       ...emptyTrendSlice(),
       costCents: 0,
       count: 0,
+      pricedEquivalentCostCents: null,
       speed: {
         normal: emptyTrendSlice(),
         fast: emptyTrendSlice(),
@@ -676,10 +742,13 @@ function buildTrendSeries(events, range, now = Date.now()) {
     const bucket = buckets[index];
     addTrendSlice(bucket, t, event);
     addTrendSlice(bucket.speed[eventSpeedKey(event)], t, event);
-    const model = normalizeModelDescriptor(event.model).base;
+    const model = usageModel(event.model).base;
     bucket.models[model] ||= emptyTrendSlice();
     addTrendSlice(bucket.models[model], t, event);
     bucket.count += 1;
+    if (event.equivalentCostCents != null) {
+      bucket.pricedEquivalentCostCents = (bucket.pricedEquivalentCostCents ?? 0) + num(event.equivalentCostCents);
+    }
   }
   return buckets;
 }
@@ -816,27 +885,33 @@ function lastEventFromHistory(events) {
 }
 
 function trendBundle(events, now) {
-  return {
+  const build = () => ({
     day: buildTrendSeries(events, "day", now),
     week: buildTrendSeries(events, "week", now),
     month: buildTrendSeries(events, "month", now),
-  };
+  });
+  if (events.length < 1024) return build();
+  // All three charts use local calendar boundaries. A timezone or DST change
+  // must not reuse different buckets even when the event identities match.
+  const key = JSON.stringify(['day', 'week', 'month'].map(range => makeTrendBoundaries(range, now)));
+  return trendCache.get(key, events, build);
 }
 
-function withCursorHistoryTotals(snapshot, events, now = Date.now()) {
+function withCursorHistoryTotals(snapshot, events, now = Date.now(), billedEvents = events) {
   if (!snapshot) return null;
   const windows = { m5: [], h1: [], today: [] };
+  const dayStart = startOfLocalDay(now);
   for (const event of events) {
     if (event.timestamp >= now - 5 * 60_000) windows.m5.push(event);
     if (event.timestamp >= now - 60 * 60_000) windows.h1.push(event);
-    if (event.timestamp >= startOfLocalDay(now)) windows.today.push(event);
+    if (event.timestamp >= dayStart) windows.today.push(event);
   }
   // Replaying quota caches must not hide another account's newer history.
   // Preserve the account ledger, dates and its original sampling time.
   return { ...snapshot,
     tokens: { ...snapshot.tokens, ...Object.fromEntries(Object.entries(windows).map(([key, rows])=>[key, sumEventTokens(rows)])), d30: sumEventTokens(events) },
     costs: { ...snapshot.costs, all30Equivalent: costSummary(events), todayEquivalent: costSummary(windows.today),
-      todayCents: windows.today.reduce((sum,event)=>sum+eventCostCents(event),0) },
+      todayCents: billedEvents.reduce((sum, event) => sum + (event.timestamp >= dayStart ? eventCostCents(event) : 0), 0) },
     modelBreakdowns: buildModelBreakdowns(events), trends: trendBundle(events, now),
     lastEvent: lastEventFromHistory(events), eventCount: eventCount(events) };
 }
@@ -920,20 +995,20 @@ async function fetchCursorSnapshot(pricingSnapshot) {
   const lastUsage = history.loadCache(`cursor-usage-status:${auth.accountKey}`)?.value;
   history.saveCache("cursor-active-account", { accountKey: auth.accountKey });
 
+  const observedPercent = (...values) => values.some((value) => finitePercent(value) != null) ? pickUsagePercent(...values) : null;
   const autoPct = merged ? subscription.officialQuota?.usedPercent ?? cursorSubscription.number(planUsage.autoPercentUsed)
-    : pickUsagePercent(individual.autoPercentUsed, planUsage.autoPercentUsed);
-  const officialAutoPct = [individual.autoPercentUsed, planUsage.autoPercentUsed]
-    .some((value) => finitePercent(value) != null) || subscription.officialQuota ? autoPct : null;
-  const apiPct = pickUsagePercent(individual.apiPercentUsed, planUsage.apiPercentUsed);
+    : observedPercent(individual.autoPercentUsed, planUsage.autoPercentUsed);
+  const apiPct = observedPercent(individual.apiPercentUsed, planUsage.apiPercentUsed);
   const totalPct = pickUsagePercent(individual.totalPercentUsed, planUsage.totalPercentUsed);
-  const includedLimit = num(individual.limit ?? planUsage.limit);
-  const includedUsed = num(individual.used ?? planUsage.includedSpend);
-  const includedRemaining = individual.remaining != null ? num(individual.remaining) : Math.max(0, includedLimit - includedUsed);
+  const includedLimit = cursorSubscription.number(individual.limit ?? planUsage.limit);
+  const includedUsed = cursorSubscription.number(individual.used ?? planUsage.includedSpend);
+  const includedRemaining = cursorSubscription.number(individual.remaining)
+    ?? (includedLimit != null && includedUsed != null ? Math.max(0, includedLimit - includedUsed) : null);
   const bonusUsed = num(individual.breakdown?.bonus ?? planUsage.bonusSpend);
   const samplePool = `${subscription.pool}:${auth.accountKey}`;
-  if (cycleEnd == null || cycleEnd > now) history.saveQuotaSample({ source: "cursor", pool: samplePool, timestamp: now, usedPercent: autoPct,
+  if (autoPct != null && (cycleEnd == null || cycleEnd > now)) history.saveQuotaSample({ source: "cursor", pool: samplePool, timestamp: now, usedPercent: autoPct,
     windowMinutes: subscription.windowMinutes, resetsAt: cycleEnd, startsAt: subscription.startsEstimated ? null : cycleStart });
-  if (!merged) history.saveQuotaSample({ source: "cursor", pool: `other-models:${auth.accountKey}`, timestamp: now, usedPercent: apiPct, resetsAt: cycleEnd, startsAt: cycleStart });
+  if (!merged && apiPct != null && (cycleEnd == null || cycleEnd > now)) history.saveQuotaSample({ source: "cursor", pool: `other-models:${auth.accountKey}`, timestamp: now, usedPercent: apiPct, resetsAt: cycleEnd, startsAt: cycleStart });
 
   let cursorTokens = emptyTokens();
   let otherTokens = emptyTokens();
@@ -978,16 +1053,7 @@ async function fetchCursorSnapshot(pricingSnapshot) {
   const cursorPlanName = plan?.planInfo?.planName || summary?.membershipType || auth.membership || "Cursor";
   const cursorCapacity = merged ? null : codexAccounting.cursorCapacity(summary?.membershipType) || codexAccounting.cursorCapacity(auth.membership) || codexAccounting.cursorCapacity(cursorPlanName);
   const cursorPoolQuota = merged ? { ...cursorSubscription.unknownQuota(autoPct), ...subscription.officialQuota?.quotaEstimate }
-    : cursorModelQuota(cursorCapacity, officialAutoPct, cursorPoolEvents, cursorPoolEquivalent);
-  let equivalentQuota = merged ? cursorSubscription.equivalentQuota(cursorPoolEvents, autoPct,
-    { startsAt: cycleStart, resetsAt: cycleEnd, sampledAt: now, hasOtherIncludedUsage: lastUsage?.hasOtherIncludedUsage }) : null;
-  if (merged && usageError) {
-    const previous = cursorSubscription.cachedSnapshot(history, auth.accountKey)?.value?.cursorModels?.equivalentQuota;
-    equivalentQuota = previous?.resetsAt === cycleEnd && previous?.startsAt === cycleStart
-      ? { ...previous, stale: true }
-      : { ...equivalentQuota, inferredTotalCents: null, packageTotalCents: null, inferredRemainingCents: null,
-        estimateStatus: 'usage-unavailable', stale: true, sampledAt: lastUsage?.sampledAt ?? null };
-  }
+    : cursorModelQuota(cursorCapacity, autoPct, cursorPoolEvents, cursorPoolEquivalent);
   const otherPoolQuota = inferPoolQuota(otherPoolEquivalent, apiPct, includedLimit);
   const todayEquivalent = costSummary(todayEvents);
 
@@ -1013,21 +1079,21 @@ async function fetchCursorSnapshot(pricingSnapshot) {
       sampledAt: now,
       startsEstimated: subscription.startsEstimated, windowMinutes: subscription.windowMinutes,
       expired: cycleEnd != null && cycleEnd <= now,
-      percentUsed: cursorPoolQuota.percentUsed ?? autoPct,
-      percentRemaining: cursorPoolQuota.percentRemaining ?? (autoPct == null ? null : Math.max(0, 100 - autoPct)),
-      officialPercentUsed: officialAutoPct,
+      percentUsed: autoPct,
+      percentRemaining: autoPct == null ? null : Math.max(0, 100 - autoPct),
+      officialPercentUsed: autoPct,
       message: period?.autoModelSelectedDisplayMessage || summary?.autoModelSelectedDisplayMessage || null,
       tokens: lastUsage ? decorateTokens(cursorTokens) : { total: null, effective: null },
       apiEquivalent: cursorPoolEquivalent,
       quotaEstimate: cursorPoolQuota,
-      ...(merged ? { equivalentQuota } : {}),
       speedUsage: speedUsageSummary(cursorPoolEvents),
     },
     otherModels: merged ? null : {
       samplePool: `other-models:${auth.accountKey}`, resetsAt: cycleEnd, startsAt: cycleStart,
       sampledAt: now,
       name: "其他模型", hint: "Claude / GPT 等", percentUsed: apiPct,
-      percentRemaining: Math.max(0, 100 - apiPct),
+      percentRemaining: apiPct == null ? null : Math.max(0, 100 - apiPct),
+      officialPercentUsed: apiPct,
       message: period?.namedModelSelectedDisplayMessage || summary?.namedModelSelectedDisplayMessage || null,
       includedCents: { used: includedUsed, limit: includedLimit, remaining: includedRemaining },
       bonusCents: bonusUsed,
@@ -1102,7 +1168,7 @@ function codexRateWindows(rate) {
 function currentCodexRateWindow(window, now = Date.now()) {
   if (!window) return null;
   const resetsAt = Number(window.resetsAt);
-  if (!Number.isFinite(resetsAt) || resetsAt > now) return { ...window, expired: false };
+  if (window.resetsAt == null || !Number.isFinite(resetsAt) || resetsAt > now) return { ...window, expired: false };
   return {
     ...window,
     sampledUsedPercent: window.usedPercent,
@@ -1125,6 +1191,9 @@ function quotaWindowLabel(windowMinutes) {
 
 function buildCodexSnapshot(now = Date.now(), pricingSnapshot = null) {
   const history = getHistory();
+  history.applyCodexAccounting(pricingSnapshot, {
+    version: codexAccounting.GPT62_VERSION, model: codexAccounting.GPT62_MODELS,
+  });
   const scan = scanCodexUsage(history);
   const codexDedupe = history.migrateCodexCumulativeEvents(scan.events);
   history.db.exec("BEGIN");
@@ -1146,12 +1215,22 @@ function buildCodexSnapshot(now = Date.now(), pricingSnapshot = null) {
     ) priced.pricingStatus = `first-import-${priced.pricingStatus}`;
     return { ...event, ...priced };
   }));
+  // Native sessions take precedence over aggregate Hub/CLI turn records.
+  // Retry unreadable native files before considering potential duplicates.
+  if (!scan.scanErrors?.length) {
+    const extras = require("./codex-extras.cjs").refreshExtras(history, pricingSnapshot, now);
+    if (extras && Object.keys(extras.added).length) scan.available = true;
+    for (const label of extras?.errors || []) (scan.scanErrors ||= []).push({ message: label + " 用量暂时无法读取" });
+  }
   if (!scan.scanErrors?.length) {
     history.applyCodexAccounting(pricingSnapshot);
     history.applyCodexAccounting(pricingSnapshot, {
       version: codexAccounting.GPT61_VERSION, model: "gpt-6.1-sol",
     });
   }
+  // Price existing Terra records before building any Codex summaries. The
+  // scanner checkpoint may no longer revisit older, previously unpriced rows.
+  history.backfillUnpricedCodexModel(pricingSnapshot, "gpt-6.1-terra");
   history.unifyCodexDollarEquivalent();
   const rate = getVerification().displayRate(now) || scan.rateLimit;
   const sampledRateWindows = codexRateWindows(rate);
@@ -1166,6 +1245,7 @@ function buildCodexSnapshot(now = Date.now(), pricingSnapshot = null) {
     : codexPeriodStart({ primary: usageWindow }, now);
   const periodEvents = history.getEvents({ copy: false, sources: "codex", start: periodStart, end: now + 60_000 });
   const quotaSamples = history.getQuotaSamples({ copy: false, source: "codex", end: (rate?.timestamp || now) + 1 });
+  const codexChanged = computeQuotaLastChangedAt(quotaSamples);
   const quotaWindows = rateWindows.map((window) => {
     const start = window.expired ? window.expiredAt : codexPeriodStart({ primary: window }, now);
     const sampledAt = window.sampledAt ?? rate?.timestamp ?? now;
@@ -1174,10 +1254,20 @@ function buildCodexSnapshot(now = Date.now(), pricingSnapshot = null) {
     const estimate = estimateQuota({ samples: quotaSamples, events, window,
       sampledAt: Math.min(now, sampledAt), planType: window.planType || rate?.planType || scan.planType });
     const dollarQuota = codexAccounting.quota(window, window.planType || rate?.planType || scan.planType, quotaEquivalent.equivalentCostCents);
+    const latestSample = quotaSamples.filter((s) => (!s.quality || s.quality === "valid") && Number(s.windowMinutes) === Number(window.windowMinutes)).at(-1);
+    const liveChanged = window.usedPercent != null && sampledAt != null && (
+      !latestSample || latestSample.usedPercent == null
+        ? Number(window.usedPercent) > 0
+        : (Math.abs(Number(window.usedPercent) - Number(latestSample.usedPercent)) >= 0.001 ||
+          (window.resetsAt != null && latestSample.resetsAt != null && Math.abs(window.resetsAt - latestSample.resetsAt) > 60_000
+            && (Number(window.usedPercent) > 0 || Number(latestSample.usedPercent) > 0)))
+    ) ? sampledAt : null;
+    const lastChangedAt = [window.lastChangedAt, codexChanged[`codex-${window.windowMinutes}`], liveChanged]
+      .reduce((best, cur) => (cur != null && Number.isFinite(Number(cur)) && (best == null || Number(cur) > best) ? Number(cur) : best), null);
     return {
       ...window,
-      officialUsedPercent: window.usedPercent,
-      ...(dollarQuota ? {usedPercent:dollarQuota.percentUsed,percentRemaining:dollarQuota.percentRemaining} : {}),
+      officialUsedPercent: window.expired ? window.sampledUsedPercent : window.usedPercent,
+      lastChangedAt,
       planType: rate.planType || scan.planType,
       name: quotaWindowLabel(window.windowMinutes),
       speedUsage: speedUsageSummary(events, { quota: true }),
@@ -1236,8 +1326,7 @@ function buildCodexSnapshot(now = Date.now(), pricingSnapshot = null) {
       h1: sumEventTokens(hourEvents),
       m5: sumEventTokens(minuteEvents),
     },
-    modelBreakdowns: buildModelBreakdowns(periodEvents),
-    trends: trendBundle(trendEvents, now),
+    // publicSourceSnapshot supplies charts from the official API price view.
     lastEvent: lastEventFromHistory(trendEvents),
     eventCount: eventCount(periodEvents),
     apiEquivalent: {
@@ -1385,6 +1474,41 @@ async function buildKimiSnapshot(now = Date.now(), pricingSnapshot, history = ge
     costs: { today: costSummary(today), month: costSummary(events) },
     requests: { today: eventCount(today), month: eventCount(events) } };
 }
+async function buildZCodeSnapshot(now = Date.now(), pricingSnapshot, history = getHistory(), { network = true } = {}) {
+  const scan = await zcodeUsage.scanIncrementalZCodeUsage(history);
+  const previous = new Map(scan.events.length ? history.getEvents({ copy: false, sources: "zcode", end: now + 60000 }).map(e => [e.eventKey, e]) : []);
+  history.upsertEvents(scan.events.filter(event => !previous.has(event.eventKey) || previous.get(event.eventKey).timestamp <= event.timestamp).map(event => {
+    const existing = previous.get(event.eventKey);
+    return { ...event, ...priceEvent(event, history.pricingSnapshot(existing?.pricingSnapshotId) || pricingSnapshot) };
+  }));
+  const subscription = await zcodeUsage.fetchSubscription(history, { now, cachedOnly: !network });
+  const events = history.getEvents({ copy: false, sources: "zcode", start: startOfLocalDay(now - 29 * DAY_MS), end: now + 60000 });
+  const today = events.filter(e => e.timestamp >= startOfLocalDay(now));
+  return { ...scan, events: undefined, subscription, quota: subscription.quota, planName: subscription.planName || "ZCode",
+    fetchedAt: now, available: scan.files > 0 || subscription.accountKey != null || events.length > 0,
+    tokens: { today: sumEventTokens(today), month: sumEventTokens(events) },
+    costs: { today: costSummary(today), month: costSummary(events) },
+    requests: { today: eventCount(today), month: eventCount(events) } };
+}
+
+async function buildAntigravitySnapshot(now, pricingSnapshot, history, { network = true } = {}) {
+  history.applyAntigravityGeminiAccounting(pricingSnapshot);
+  const scan = antigravityEvents.scanIncrementalUsage(history);
+  const previous = new Map(scan.events.length ? history.getEvents({ copy: false, sources: 'antigravity', end: now + 60000 }).map(e => [e.eventKey, e]) : []);
+  history.upsertEvents(scan.events.map(event => {
+    const stored = previous.get(event.eventKey);
+    const locked = stored?.equivalentCostCents != null ? history.pricingSnapshot(stored.pricingSnapshotId) : null;
+    return { ...event, ...priceEvent(event, locked || pricingSnapshot) };
+  }));
+  const subscription = await antigravityUsage.fetchSubscription(history, { now, cachedOnly: !network });
+  const events = history.getEvents({ copy: false, sources: 'antigravity', start: startOfLocalDay(now - 29 * DAY_MS), end: now + 60000 });
+  const today = events.filter(e => e.timestamp >= startOfLocalDay(now));
+  return { ...scan, events: undefined, available: scan.files > 0 || subscription.sampledAt != null || events.length > 0,
+    subscription, quota: subscription.quota, planName: subscription.planName || 'Antigravity', fetchedAt: now,
+    tokenUsageSupported: true, billingSupported: false,
+    tokens: { today: sumEventTokens(today), month: sumEventTokens(events) },
+    costs: { today: costSummary(today), month: costSummary(events) }, requests: { today: eventCount(today), month: eventCount(events) } };
+}
 
 function sourceView(label, periodLabel, events, now, costAvailable = null) {
   const costs = costSummary(events);
@@ -1395,9 +1519,34 @@ function sourceView(label, periodLabel, events, now, costAvailable = null) {
     costAvailable: costAvailable == null ? costs.pricedEvents > 0 : costAvailable,
     costCoveragePercent: costs.coveragePercent,
     costs,
+    lastEvent: lastEventFromHistory(events),
     modelBreakdowns: buildModelBreakdowns(events),
     trends: trendBundle(events, now),
   };
+}
+
+const modelSources = {
+  all: "全部", cursor: "Cursor", codex: "Codex", claude: "Claude Code", deepseek: "DeepSeek Harness",
+  devin: "Devin", kimi: "Kimi Code", zcode: "ZCode", antigravity: "Antigravity",
+};
+
+function modelUsageResult(key, start, now, usage) {
+  const label = MODEL_RANGE_SPECS[key].label;
+  const sources = {};
+  for (const [source, name] of Object.entries(modelSources)) {
+    const { count, priced, length, modelBreakdowns } = usage(source);
+    sources[source] = {
+      label: name, periodLabel: label, eventCount: count, costAvailable: priced > 0,
+      costCoveragePercent: length ? priced / length * 100 : 100, modelBreakdowns,
+    };
+  }
+  return { key, label, start, end: now, sources };
+}
+
+function modelCounts(rows) {
+  let priced = 0;
+  for (const row of rows) if (row.equivalentCostCents != null) priced++;
+  return { count: eventCount(rows), priced, length: rows.length };
 }
 
 function buildModelUsage(events, rangeKey = "month1", now = Date.now()) {
@@ -1408,48 +1557,66 @@ function buildModelUsage(events, rangeKey = "month1", now = Date.now()) {
     const timestamp = parseIsoOrMs(event.timestamp);
     return timestamp >= start && timestamp < now + 60_000;
   });
-  const sourceUsage = (label, rows) => {
-    const costs = costSummary(rows);
-    return {
-      label,
-      periodLabel: spec.label,
-      eventCount: eventCount(rows),
-      costAvailable: costs.pricedEvents > 0,
-      costCoveragePercent: costs.coveragePercent,
-      modelBreakdowns: buildModelBreakdowns(rows),
-    };
-  };
-  const cursorEvents = rowsInRange.filter((event) => event.source === "cursor");
-  const codexEvents = rowsInRange.filter((event) => event.source === "codex");
-  const claudeEvents = rowsInRange.filter((event) => event.source === "claude");
-  return {
-    key,
-    label: spec.label,
-    start,
-    end: now,
-    sources: {
-      all: sourceUsage("全部", rowsInRange),
-      cursor: sourceUsage("Cursor", cursorEvents),
-      codex: sourceUsage("Codex", codexEvents),
-      claude: sourceUsage("Claude Code", claudeEvents),
-      deepseek: sourceUsage("DeepSeek Harness", rowsInRange.filter((event) => event.source === "deepseek")),
-      devin: sourceUsage("Devin", rowsInRange.filter((event) => event.source === "devin")),
-      kimi: sourceUsage("Kimi Code", rowsInRange.filter((event) => event.source === "kimi")),
-    },
-  };
+  return modelUsageResult(key, start, now, source => {
+    const rows = source === "all" ? rowsInRange : rowsInRange.filter(event => event.source === source);
+    return { ...modelCounts(rows), modelBreakdowns: buildModelBreakdowns(rows) };
+  });
 }
 
-function getModelUsage(rangeKey = "month1", now = Date.now()) {
+function summarizeModelDay(rows) {
+  const bySource = new Map();
+  for (const row of rows) {
+    if (!bySource.has(row.source)) bySource.set(row.source, []);
+    bySource.get(row.source).push(row);
+  }
+  const summarize = events => ({ ...modelCounts(events), groups: groupModelEvents(events) });
+  const all = summarize(rows);
+  const result = new Map([["all", all]]);
+  for (const [source, events] of bySource) {
+    if (source !== "all" && Object.hasOwn(modelSources, source)) {
+      result.set(source, events.length === rows.length ? all : summarize(events));
+    }
+  }
+  return result;
+}
+
+function getModelUsage(rangeKey = "month1", now = Date.now(), history = getHistory()) {
   const key = Object.hasOwn(MODEL_RANGE_SPECS, rangeKey) ? rangeKey : "month1";
   const spec = MODEL_RANGE_SPECS[key];
   const start = spec.durationMs == null ? 0 : Math.max(0, now - spec.durationMs);
-  const events = getHistory().getEvents({ copy: false, start, end: now + 60_000 });
+  if (spec.durationMs == null || spec.durationMs > 30 * DAY_MS) {
+    history.prepareApiPrices();
+    const revision = history.readCache?.revision("events");
+    const days = history.apiModelDays(start, now + 60_000, summarizeModelDay);
+    const result = modelUsageResult(key, start, now, source => {
+      const groups = groupModelEvents([]);
+      let count = 0, priced = 0, length = 0;
+      for (const day of days) {
+        const part = day.get(source);
+        if (!part) continue;
+        count += part.count;
+        priced += part.priced;
+        length += part.length;
+        mergeModelGroups(groups, part.groups);
+      }
+      // Preserve the single-pass addition order used by buildModelBreakdowns
+      // for small inputs. Regrouping floating point costs can change their bits.
+      if (days.length > 1 && length > 0 && length < 1024) {
+        const rows = history.getApiEvents({ sources: source === "all" ? undefined : source, start, end: now + 60_000 });
+        return { ...modelCounts(rows), modelBreakdowns: buildModelBreakdowns(rows) };
+      }
+      return { count, priced, length, modelBreakdowns: finishModelBreakdowns(groups) };
+    });
+    if (history.readCache?.revision("events") === revision) return result;
+    // A concurrent import may have raced the supplemental small-source reads.
+  }
+  const events = history.getApiEvents({ start, end: now + 60_000 });
   return buildModelUsage(events, key, now);
 }
 
 function getTrendUsage(payload, now = Date.now(), history = getHistory()) {
   const range = TrendRange.spec(payload, now);
-  const events = history.getEvents({ copy: false, start: range.start, end: range.end });
+  const events = history.getApiEvents({ start: range.start, end: range.end });
   const sourceUsage = (label, rows) => {
     const costs = costSummary(rows);
     return { label, costAvailable: costs.pricedEvents > 0, costCoveragePercent: costs.coveragePercent,
@@ -1463,11 +1630,39 @@ function getTrendUsage(payload, now = Date.now(), history = getHistory()) {
     deepseek: sourceUsage("DeepSeek Harness", events.filter((event) => event.source === "deepseek")),
     devin: sourceUsage("Devin", events.filter((event) => event.source === "devin")),
     kimi: sourceUsage("Kimi Code", events.filter((event) => event.source === "kimi")),
+    zcode: sourceUsage("ZCode", events.filter((event) => event.source === "zcode")),
+    antigravity: sourceUsage("Antigravity", events.filter(event => event.source === "antigravity")),
   } };
 }
 
 const sourceSnapshots = new (require("./source-snapshot-cache.cjs").SourceSnapshotCache)();
 let sourceCursorAccount = null;
+
+function publicQuotaWindow(window) {
+  if (!window) return window;
+  const { quotaEstimate, equivalentQuota, apiEquivalent, speedUsage, ...reading } = window;
+  if (speedUsage?.total > 0) {
+    const { normal, fast, unknown, total } = speedUsage;
+    reading.speedUsage = { normal: normal / total, fast: fast / total, unknown: unknown / total, total: 1 };
+  }
+  return reading;
+}
+
+function publicSourceSnapshot(snapshot, usage, events, now) {
+  if (!snapshot) return snapshot;
+  const { quota, apiEquivalent, quotaEquivalent, accounting, speedUsage, ...details } = snapshot;
+  let publicQuota = quota;
+  if (quota?.windows) {
+    const { fit, ...observations } = quota;
+    publicQuota = { ...observations, windows: quota.windows.map(publicQuotaWindow) };
+    for (const key of ["active", "primary", "secondary"]) {
+      if (Object.hasOwn(quota, key)) publicQuota[key] = publicQuotaWindow(quota[key]);
+    }
+  }
+  return { ...details, quota: publicQuota, costAvailable: usage.costAvailable,
+    lastEvent: usage.lastEvent, trends: usage.trends, modelBreakdowns: usage.modelBreakdowns,
+    costs: { month: usage.costs, today: costSummary(events.filter((event) => event.timestamp >= startOfLocalDay(now))) } };
+}
 let sourceAccountContext;
 
 async function fetchSnapshot({ forcePricing = false, sources = null, network = true } = {}) {
@@ -1489,7 +1684,7 @@ async function fetchSnapshot({ forcePricing = false, sources = null, network = t
   history.saveCache("cursor-active-account", { accountKey: cursorAccount });
   const pricingResult = await refreshPricing(history, { force: forcePricing, now, cachedOnly: !network });
   const pricingSnapshot = pricingResult.snapshot;
-  const [cursorResult, codexResult, claudeResult, deepseekResult, devinResult, kimiResult] = await sourceSnapshots.collect({
+  const [cursorResult, codexResult, claudeResult, deepseekResult, devinResult, kimiResult, zcodeResult, antigravityResult] = await sourceSnapshots.collect({
     cursor: () => {
       if (!network) throw new Error('等待后台联网同步');
       return fetchCursorSnapshot(pricingSnapshot);
@@ -1501,12 +1696,14 @@ async function fetchSnapshot({ forcePricing = false, sources = null, network = t
     deepseek: () => buildDeepSeekSnapshot(now, { network }),
     devin: () => buildDevinSnapshot(now, pricingSnapshot, history, { network }),
     kimi: () => buildKimiSnapshot(now, pricingSnapshot, history, { network }),
+    zcode: () => buildZCodeSnapshot(now, pricingSnapshot, history, { network }),
+    antigravity: () => buildAntigravitySnapshot(now, pricingSnapshot, history, { network }),
   }, { sources: forcePricing ? null : sources, pricingKey: JSON.stringify([pricingSnapshot?.id, pricingSnapshot?.fetchedAt, pricingSnapshot?.status]) });
 
   // Each builder has already committed its events. Failed/partial scans keep
   // the previous durable cursor so a restart can retry without losing history.
   for (const [source, result, commit] of [['codex', codexResult, commitCodexScan], ['claude', claudeResult, commitClaudeScan],
-    ['deepseek', deepseekResult, commitDeepSeekScan], ['devin', devinResult, commitDevinScan], ['kimi', kimiResult, kimiUsage.commitKimiScan]]) {
+    ['deepseek', deepseekResult, commitDeepSeekScan], ['devin', devinResult, commitDevinScan], ['kimi', kimiResult, kimiUsage.commitKimiScan], ['zcode', zcodeResult, zcodeUsage.commitZCodeScan], ['antigravity', antigravityResult, antigravityEvents.commitScan]]) {
     if (result.status === 'fulfilled' && !result.value.scanErrors?.length) {
       try { commit(history); } catch { /* A cache write must not discard usable data. */ }
     }
@@ -1531,7 +1728,8 @@ async function fetchSnapshot({ forcePricing = false, sources = null, network = t
     history.upsertEvents(unpriced.map((event) => ({
       ...event,
       ...(() => {
-        const eventPricing = history.pricingSnapshot(event.pricingSnapshotId) || pricingSnapshot;
+        const eventPricing = event.source === 'antigravity' ? pricingSnapshot
+          : history.pricingSnapshot(event.pricingSnapshotId) || pricingSnapshot;
         const priced = priceEvent(event, eventPricing, {
           authoritativeTotalCents: event.source === "cursor" && !event.eventKey.startsWith("cursor:v3:") ? event.costCents : null,
           authoritativeSource: "charged-total",
@@ -1577,64 +1775,51 @@ async function fetchSnapshot({ forcePricing = false, sources = null, network = t
   const devinError = devinResult.status === "fulfilled" ? devinResult.value.scanErrors[0] || devinResult.value.subscription.error : "Devin 数据读取失败";
   const kimi = kimiResult.status === "fulfilled" && kimiResult.value.available ? kimiResult.value : null;
   const kimiError = kimiResult.status === "fulfilled" ? kimiResult.value.scanErrors[0] || kimiResult.value.subscription.error : "Kimi Code 数据读取失败";
-  if (!cursor && !codex && !claude && !deepseek && !devin && !kimi) throw new Error(cursorError || codexError || claudeError || deepseekError || devinError || kimiError || "未找到可用的用量数据");
-
-  if (codex) {
-    const start = monthBounds(now).startAt - WEEK_MS;
-    codex.monthlyQuota = buildCodexMonthly({
-      capacitiesByPlan: { plus: 10000, prolite: 50000, pro: 200000, pro5x:50000, pro20x:200000 },
-      dollarBased: true,
-      windows: codex.quota?.windows,
-      shortLimit: codex.quota?.shortLimit,
-      samples: history.getQuotaSamples({ copy: false, source: "codex", start, end: now + 1 }),
-      events: history.getQuotaConsumption({ source: "codex", start, end: now + 1 }),
-      now,
-    });
-  }
+  const zcode = zcodeResult.status === "fulfilled" && zcodeResult.value.available ? zcodeResult.value : null;
+  const zcodeError = zcodeResult.status === "fulfilled" ? zcodeResult.value.scanErrors[0] || zcodeResult.value.subscription.error : "ZCode 数据读取失败";
+  const antigravity = antigravityResult.status === 'fulfilled' && antigravityResult.value.available ? antigravityResult.value : null;
+  const antigravityError = antigravityResult.status === 'fulfilled' ? antigravityResult.value.scanErrors[0] || antigravityResult.value.subscription.error : 'Antigravity 本机状态读取失败';
+  if (!cursor && !codex && !claude && !deepseek && !devin && !kimi && !zcode && !antigravity) throw new Error(cursorError || codexError || claudeError || deepseekError || devinError || kimiError || zcodeError || antigravityError || "未找到可用的用量数据");
 
   const trendStart = startOfLocalDay(now - 29 * DAY_MS);
-  const cursorTrendEvents = history.getEvents({ copy: false, sources: "cursor", start: trendStart, end: now + 60_000 });
-  cursor = withCursorHistoryTotals(cursor, cursorTrendEvents, now);
-  const codexTrendEvents = history.getEvents({ copy: false, sources: "codex", start: trendStart, end: now + 60_000 });
-  const claudeTrendEvents = history.getEvents({ copy: false, sources: "claude", start: trendStart, end: now + 60_000 });
-  const deepseekTrendEvents = history.getEvents({ copy: false, sources: "deepseek", start: trendStart, end: now + 60_000 });
-  const devinTrendEvents = history.getEvents({ copy: false, sources: "devin", start: trendStart, end: now + 60000 });
-  const kimiTrendEvents = history.getEvents({ copy: false, sources: "kimi", start: trendStart, end: now + 60000 });
-  if (kimi) {
-    // The unpriced-event pass may have filled a newly supported model after
-    // collection. Overview and charts must use the same final history rows.
-    const today = kimiTrendEvents.filter(event => event.timestamp >= startOfLocalDay(now));
-    kimi.costs = { today: costSummary(today), month: costSummary(kimiTrendEvents) };
+  history.prepareApiPrices({ retryUnknown: pricingResult.updated });
+  const apiEvents = (source) => history.getApiEvents({ sources: source, start: trendStart, end: now + 60_000 });
+  const cursorTrendEvents = apiEvents("cursor");
+  if (cursor) {
+    const billedEvents = history.getEvents({ sources: "cursor", start: startOfLocalDay(now), end: now + 60_000, copy: false });
+    cursor = withCursorHistoryTotals(cursor, cursorTrendEvents, now, billedEvents);
   }
-  const combinedEvents = [...cursorTrendEvents, ...codexTrendEvents, ...claudeTrendEvents, ...deepseekTrendEvents, ...devinTrendEvents, ...kimiTrendEvents].sort((a, b) => a.timestamp - b.timestamp);
+  const codexTrendEvents = apiEvents("codex");
+  const claudeTrendEvents = apiEvents("claude");
+  const deepseekTrendEvents = apiEvents("deepseek");
+  const devinTrendEvents = apiEvents("devin");
+  const kimiTrendEvents = apiEvents("kimi");
+  const zcodeTrendEvents = apiEvents("zcode");
+  const antigravityTrendEvents = apiEvents("antigravity");
+  const combinedEvents = [...cursorTrendEvents, ...codexTrendEvents, ...claudeTrendEvents, ...deepseekTrendEvents, ...devinTrendEvents, ...kimiTrendEvents, ...zcodeTrendEvents, ...antigravityTrendEvents].sort((a, b) => a.timestamp - b.timestamp);
   const combinedToday = combinedEvents.filter((event) => event.timestamp >= startOfLocalDay(now));
   const combinedHour = combinedEvents.filter((event) => event.timestamp >= now - 60 * 60_000);
   const combinedFiveMinutes = combinedEvents.filter((event) => event.timestamp >= now - 5 * 60_000);
-  const codexTrendCosts = costSummary(codexTrendEvents);
-
-  const cursorView = cursor ? {
-    label: "Cursor",
-    periodLabel: "最近 30 天 · 所有已采集 Cursor 账号",
-    eventCount: cursor.eventCount,
-    costAvailable: true,
-    costCoveragePercent: cursor.costs?.all30Equivalent?.coveragePercent ?? 100,
-    modelBreakdowns: cursor.modelBreakdowns,
-    trends: cursor.trends,
-  } : sourceView("Cursor", "最近 30 天", cursorTrendEvents, now, true);
-  const codexView = codex ? {
-    label: "Codex",
-    periodLabel: codex.periodLabel,
-    eventCount: codex.eventCount,
-    costAvailable: codexTrendCosts.pricedEvents > 0,
-    costCoveragePercent: codexTrendCosts.coveragePercent,
-    modelBreakdowns: codex.modelBreakdowns,
-    trends: codex.trends,
-  } : sourceView("Codex", "最近 30 天", codexTrendEvents, now);
+  const providers = {
+    codex: ["Codex", codex, codexTrendEvents], claude: ["Claude Code", claude, claudeTrendEvents],
+    deepseek: ["DeepSeek Harness", deepseek, deepseekTrendEvents], devin: ["Devin", devin, devinTrendEvents],
+    kimi: ["Kimi Code", kimi, kimiTrendEvents], zcode: ["ZCode", zcode, zcodeTrendEvents],
+    antigravity: ["Antigravity", antigravity, antigravityTrendEvents],
+  };
+  const usageViews = {
+    all: sourceView("全部", "最近 30 天", combinedEvents, now),
+    cursor: sourceView("Cursor", "最近 30 天 · 所有已采集 Cursor 账号", cursorTrendEvents, now),
+  };
+  const providerSnapshots = {};
+  for (const [source, [name, snapshot, events]] of Object.entries(providers)) {
+    usageViews[source] = sourceView(name, "最近 30 天", events, now);
+    providerSnapshots[source] = publicSourceSnapshot(snapshot, usageViews[source], events, now);
+  }
 
   const base = cursor || {
     fetchedAt: now,
     email: null,
-    planName: codex?.planName || claude?.planName || deepseek?.planName || devin?.planName || kimi?.planName || "本机用量",
+    planName: codex?.planName || claude?.planName || deepseek?.planName || devin?.planName || kimi?.planName || zcode?.planName || antigravity?.planName || "本机用量",
     billingCycleStart: null,
     billingCycleEnd: null,
     daysLeft: null,
@@ -1652,11 +1837,10 @@ async function fetchSnapshot({ forcePricing = false, sources = null, network = t
   const result = {
     ...base,
     fetchedAt: now,
-    codex,
-    claude,
-    deepseek,
-    devin,
-    kimi,
+    ...providerSnapshots,
+    cursorModels: publicQuotaWindow(base.cursorModels),
+    otherModels: publicQuotaWindow(base.otherModels),
+    costs: { cycleCents: base.costs?.cycleCents, todayCents: base.costs?.todayCents, all30Equivalent: usageViews.cursor.costs },
     verification: getVerification().status(),
     modelUsage: getModelUsage(loadSettings().modelRange, now),
     localOnly: !network,
@@ -1671,15 +1855,7 @@ async function fetchSnapshot({ forcePricing = false, sources = null, network = t
       eventCount: eventCount(combinedEvents),
       costs: costSummary(combinedEvents),
     },
-    sources: {
-      all: sourceView("全部", "最近 30 天", combinedEvents, now),
-      cursor: cursorView,
-      codex: codexView,
-      claude: sourceView("Claude Code", "最近 30 天", claudeTrendEvents, now),
-      deepseek: sourceView("DeepSeek Harness", "最近 30 天", deepseekTrendEvents, now),
-      devin: sourceView("Devin", "最近 30 天", devinTrendEvents, now),
-      kimi: sourceView("Kimi Code", "最近 30 天", kimiTrendEvents, now),
-    },
+    sources: usageViews,
     persistence: history.stats(),
     sourceStatus: {
       cursor: { ok: network ? cursorResult.status === "fulfilled" : Boolean(cursor), cached: cursorCached,
@@ -1688,19 +1864,25 @@ async function fetchSnapshot({ forcePricing = false, sources = null, network = t
       claude: { ok: Boolean(claude), cached: false, error: claudeError || (claude ? null : "未找到 Claude Code 本机会话") },
       deepseek: { ok: Boolean(deepseek) && !deepseekError, cached: Boolean(deepseek?.balance.cached), error: deepseekError },
       kimi: { ok: Boolean(kimi) && !kimiError, cached: Boolean(kimi?.subscription.cached), error: kimiError },
+      antigravity: { ok: Boolean(antigravity) && !antigravityError, cached: Boolean(antigravity?.subscription.cached), error: antigravityError },
+      zcode: { ok: Boolean(zcode) && !zcodeError, cached: Boolean(zcode?.subscription.cached), error: zcodeError },
       devin: { ok: Boolean(devin) && !devinError, cached: Boolean(devin?.subscription.cached), error: devinError },
     },
     pricing: {
       id: pricingSnapshot?.id || null,
       fetchedAt: pricingSnapshot?.fetchedAt || null,
       status: pricingSnapshot?.status || "built-in",
-      note: pricingSnapshot?.note || null,
+      note: "官方 API 价格（美元 / 百万 Token）",
       refreshErrors: pricingResult.errors || [],
       sourceUrls: pricingSnapshot?.sourceUrls || [],
       nextCheckAt: pricingResult.nextCheckAt || null,
       updated: pricingResult.updated,
     },
   };
+  const activityWindow = ActivityCalendar.range(now);
+  result.activity = ActivityCalendar.build(history.dailyTokenTotals(activityWindow.start, activityWindow.tomorrow, { api: true }), now);
+  result.quotaLastChangedAt = computeQuotaLastChangedAt(history.getQuotaSamples({ copy: false }).filter(sample =>
+    !isRetiredGeminiDesktopPool(sample.pool)));
   require('./snapshot-cache.cjs').expireLive(result, now);
   result.quotaInsights = buildQuotaInsights(result, now);
   result.quotaTimeline = getQuotaTimeline({
@@ -1714,32 +1896,52 @@ async function fetchSnapshot({ forcePricing = false, sources = null, network = t
 
 function getQuotaTimeline({ pool, cycleKey, range = loadSettings().balanceRange, now = Date.now(), live = [] } = {}) {
   const history = getHistory();
+  const antigravityAccount = history.loadCache("antigravity-active-account")?.value.accountKey;
+  const zcodeAccount = history.loadCache("zcode-active-account")?.value.accountKey;
   const kimiAccount = history.loadCache("kimi-active-account")?.value.accountKey;
   const devinAccount = history.loadCache("devin-active-account")?.value.accountKey;
   const cursorAccount = currentCursorAccountKey();
   const currentAccountSample = sample => sample.source === "cursor" ? Boolean(cursorAccount && sample.pool?.endsWith(`:${cursorAccount}`))
+    : sample.source === "antigravity" ? Boolean(antigravityAccount && /^antigravity-quota-[a-f0-9]{24}:/.test(sample.pool) && sample.pool.endsWith(`:${antigravityAccount}`))
+    : sample.source === "zcode" ? Boolean(zcodeAccount && sample.pool?.endsWith(`:${zcodeAccount}`))
     : sample.source === "kimi" ? Boolean(kimiAccount && sample.pool?.endsWith(`:${kimiAccount}`))
     : sample.source !== "devin" || Boolean(devinAccount && sample.pool?.endsWith(`:${devinAccount}`));
-  const samples = claudeQuota.annotateQuotaSamples(history.getQuotaSamples({ copy: false }).filter(currentAccountSample),
-    history.getEvents({ copy: false, sources: "claude", start: now - 35 * DAY_MS, end: now + 60_000 }));
-  const quota = buildQuotaTimeline(samples, { pool, cycleKey, now, live: live.filter(currentAccountSample) });
+  const definitions = [...(zcodeAccount ? history.loadCache(`zcode-pools:${zcodeAccount}`)?.value || [] : []),
+    ...(antigravityAccount ? history.loadCache(`antigravity-pools:${antigravityAccount}`)?.value || [] : [])];
   const accountKey = history.loadCache("deepseek-active-account")?.value.accountKey;
   const balancePools = ["CNY", "USD"].map((currency) => {
     const exists = accountKey && history.db.prepare("SELECT 1 FROM balance_samples WHERE source = 'deepseek' AND account_key = ? AND currency = ? AND timestamp <= ? LIMIT 1").get(accountKey, currency, now);
     return { id: `deepseek-balance-${currency}`, label: `DeepSeek ${currency} 余额`, source: "deepseek", hasData: Boolean(exists) };
   });
-  const pools = [...quota.pools, ...balancePools];
+  const quotaSamples = history.getQuotaSamples({ copy: false }).filter(currentAccountSample);
+  const liveSamples = live.filter(currentAccountSample);
   if (String(pool).startsWith("deepseek-balance-")) {
     const currency = pool.endsWith("USD") ? "USD" : "CNY";
-    return { ...buildBalanceTimeline(history.getBalanceSamples({ accountKey, currency, end: now + 1 }),
-      { currency, range, cycleKey, now }), pool: `deepseek-balance-${currency}`, pools };
+    const period = ["day", "week", "month", "year"].includes(range) ? range : "day";
+    const bounds = history.balanceBounds({ accountKey, currency, end: now + 1 });
+    const cycles = cyclesCovering(bounds.minAt, bounds.maxAt, period, now);
+    const cycle = cycles.find((entry) => entry.key === cycleKey) || cycles[0];
+    const windowSamples = cycle ? history.getBalanceSamples({
+      accountKey, currency, start: cycle.startAt, end: Math.min(cycle.endAt, now + 1),
+    }) : [];
+    const balance = buildBalanceTimeline(windowSamples, { currency, range: period, cycleKey: cycle?.key, now, cycles });
+    const presence = buildQuotaTimeline(quotaSamples, { pool, now, live: liveSamples, definitions, presenceOnly: true });
+    return { ...balance, pool: `deepseek-balance-${currency}`, pools: [...presence.pools, ...balancePools] };
   }
-  return { ...quota, pools };
+  const samples = claudeQuota.annotateQuotaSamples(quotaSamples,
+    history.getEvents({ copy: false, sources: "claude", start: now - 35 * DAY_MS, end: now + 60_000 }));
+  const quota = buildQuotaTimeline(samples, { pool, cycleKey, now, live: liveSamples, definitions });
+  const lastSample = quota.series.findLast((point) => !point.projected);
+  const selectedPool = definitions.find((definition) => definition.id === quota.pool && definition.source === "antigravity");
+  // Cached historical pools may predate the explicit group field.
+  const antigravityGroup = selectedPool?.group ?? selectedPool?.label?.replace(/^Antigravity /, "").split(" · ")[0];
+  const cycleApiUsage = history.getCycleApiUsage({ pool: quota.pool, cycle: quota.cycle, now, cursorAccount, lastSample, antigravityGroup });
+  return { ...quota, cycleApiUsage, pools: [...quota.pools, ...balancePools] };
 }
 
 function queryUsageEvents({ source = "all", query = "", offset = 0, limit = 40 } = {}) {
   const sources = source && source !== "all" ? source : undefined;
-  return getHistory().queryEvents({ sources, query, offset, limit });
+  return getHistory().queryEvents({ sources, query, offset, limit, api: true });
 }
 
 function getPricingCatalog({ snapshotId = null, source = "all" } = {}) {
@@ -1748,7 +1950,7 @@ function getPricingCatalog({ snapshotId = null, source = "all" } = {}) {
   const selected = snapshotId == null
     ? mergeFallbackCatalog(history.latestPricingSnapshot())
     : history.pricingSnapshot(snapshotId);
-  const current = codexAccounting.catalog(selected || mergeFallbackCatalog(history.latestPricingSnapshot()));
+  const current = officialApiCatalog(selected || mergeFallbackCatalog(history.latestPricingSnapshot()));
   return {
     snapshots,
     selectedId: current?.id ?? null,

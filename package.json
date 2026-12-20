@@ -2,7 +2,7 @@
   "name": "cursor-usage-widget",
   "version": "1.0.0",
   "private": true,
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "CaptGyrfalcon",
   "description": "Windows notification-area widget for persistent Cursor and Codex usage history",
   "keywords": [
@@ -31,10 +31,14 @@
   "scripts": {
     "start": "electron .",
     "widget": "electron .",
+    "agent-overlay": "electron overlay",
     "preview": "node scripts/preview.cjs",
     "test": "node --test test/*.test.cjs",
     "test:taskbar-native": "node scripts/check-taskbar-native.cjs",
     "test:kimi-ui": "electron scripts/check-kimi-ui.cjs",
+    "test:antigravity-ui": "electron scripts/check-antigravity-ui.cjs",
+    "test:zcode-ui": "electron scripts/check-zcode-ui.cjs",
+    "test:zcode-runtime": "electron scripts/check-zcode-runtime.cjs",
     "test:devin-ui": "electron scripts/check-devin-ui.cjs",
     "test:cursor-ui": "electron scripts/check-cursor-ui.cjs",
     "build:icon": "node scripts/build-app-icon.cjs",

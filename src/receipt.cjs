@@ -10,28 +10,21 @@ function dayBounds(date) {
 
 function getReceipt(history, { date, source = "all", period = "day", ...options } = {}) {
   const { start, end } = ReceiptModel.range(date, period);
-  if (!["all", "cursor", "codex", "claude", "deepseek", "devin", "kimi"].includes(source)) throw new Error("数据来源无效");
+  if (!["all", "cursor", "codex", "claude", "deepseek", "devin", "kimi", "zcode", "antigravity"].includes(source)) throw new Error("数据来源无效");
+  history.prepareApiPrices();
+  const cost = "json_extract(api_price, '$.equivalentCostCents')";
   const rows = history.db.prepare(`SELECT source, model, effort, fast,
     SUM(request_count) AS count, SUM(input_tokens) AS input, SUM(output_tokens) AS output,
     SUM(cache_read_tokens) AS cacheRead, SUM(cache_write_tokens) AS cacheWrite,
-    SUM(equivalent_cost_cents) AS costCents,
-    SUM(CASE WHEN equivalent_cost_cents IS NULL THEN request_count ELSE 0 END) AS unpriced
+    SUM(${cost}) AS costCents,
+    SUM(CASE WHEN ${cost} IS NULL THEN request_count ELSE 0 END) AS unpriced
     FROM usage_events WHERE timestamp >= ? AND timestamp < ?
     ${source === "all" ? "" : "AND source = ?"}
-    GROUP BY source, model, effort, fast ORDER BY SUM(equivalent_cost_cents) DESC, source, model
+    GROUP BY source, model, effort, fast ORDER BY SUM(${cost}) DESC, source, model
   `).all(start, end, ...(source === "all" ? [] : [source]));
   const result = ReceiptModel.build(rows, { date, source, period, ...options });
-  if (source === "kimi") result.costNote = "Kimi Code 按可核验的官方 API 原价估算，非订阅实收；未知模型或费率未计价，合计仅含已计价请求";
-  if (source === "devin") result.costNote = "模型 API 等值估算 · 非 Devin 订阅扣费";
-  const deepseekCosts = rows.some(row=>row.source==='deepseek'&&row.costCents!=null);
-  const converted = deepseekCosts ? history.db.prepare(`SELECT COUNT(*) AS n FROM usage_events WHERE timestamp >= ? AND timestamp < ?
-    AND source = 'deepseek' AND pricing_status = 'official-billing-fx'`).get(start,end).n : 0;
-  const estimated = deepseekCosts ? history.db.prepare(`SELECT COUNT(*) AS n FROM usage_events WHERE timestamp >= ? AND timestamp < ?
-    AND source = 'deepseek' AND pricing_status = 'estimated-deepseek-cny-fx'`).get(start,end).n : 0;
-  if (converted && ["all","deepseek"].includes(source)) result.costNote = source === "deepseek"
-    ? "官方日账单实收 · 按历史汇率折算美元" : "API 等值费用 · 含 DeepSeek 官方账单美元换算";
-  if (estimated && ["all","deepseek"].includes(source)) result.costNote = converted
-    ? "含官方日账单实收及本机会话估算 · 按消费日汇率折算美元" : "含本机 DeepSeek 会话估算 · 按官方单价及消费日汇率计算";
+  result.costNote = "按官方 API 价格计算 · 仅汇总已计价请求";
+  if (rows.some((row) => row.source === "deepseek" && row.costCents != null)) result.costNote += " · DeepSeek 按消费日汇率换算";
   return result;
 }
 

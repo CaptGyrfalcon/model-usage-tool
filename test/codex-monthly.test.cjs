@@ -244,6 +244,25 @@ test("Codex monthly liquid preserves all portions and excludes expired/unknown f
   close(delta.amountCents, 1000); // ten percent of one week, never ten percent of the whole month
 });
 
+test("completed Pro cycles keep the old allowance and the open cycle uses the doubled one", () => {
+  const cutoff = Date.parse("2026-10-30T00:00:00+08:00");
+  const oldReset = Date.parse("2026-10-23T12:00:00+08:00");
+  const currentReset = Date.parse("2026-11-06T12:00:00+08:00");
+  const now = Date.parse("2026-10-30T15:00:00+08:00");
+  const month = buildCodexMonthly({
+    windows: [{ windowMinutes: 10080, planType: "pro5x", resetsAt: currentReset, usedPercent: 10,
+      quotaEstimate: { inferredTotalCents: 100000 } }],
+    now, shortLimit: "absent",
+    capacitiesByPlan: { pro5x: (cycle) => (cycle.resetAt > cutoff ? 100000 : 50000) },
+    samples: [{ source: "codex", windowMinutes: 10080, planType: "pro5x", resetsAt: oldReset, timestamp: oldReset - 1000, usedPercent: 40 }],
+    events: [event(oldReset - WEEK_MS + 1000, 2000)],
+  });
+  const old = month.cycles.find((cycle) => cycle.resetAt === oldReset);
+  const current = month.cycles.find((cycle) => cycle.state === "current");
+  assert.equal(old.grossCapacityCents, 50000);
+  assert.equal(current.grossCapacityCents, 100000);
+});
+
 test("unpriced events after a matching server sample retain all confirmed consumption", () => {
   const cutoff = at(12);
   const monthly = buildCodexMonthly({ windows, now, samples: [sample(at(13), 60, cutoff)],

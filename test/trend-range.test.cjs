@@ -52,7 +52,7 @@ test("custom history queries cover years and separate sources", () => {
   const now = new Date(2026, 8, 12, 12).getTime();
   const payload = { count: 2, unit: "year" };
   let query;
-  const history = { getEvents(options) {
+  const history = { getApiEvents(options) {
     query = options;
     return ["cursor", "codex"].map((source) => ({ source, timestamp: new Date(2025, 0, 1).getTime(), model: "gpt-5.6-sol", input: 20, equivalentCostCents: 5 }));
   } };

@@ -4,6 +4,8 @@
   const dateInput = $("receiptDate");
   const status = $("receiptStatus");
   const save = $("receiptSave");
+  const view = $("receiptView");
+  const sourceInput = $("receiptSource");
   const localDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   dateInput.value = localDate(new Date());
   let requestId = 0, ready = null, saving = false, rendering = null;
@@ -28,7 +30,7 @@
     status.textContent = "正在生成小票…";
     try {
       if (!dateInput.value || !dateInput.validity.valid) throw new Error("请选择有效日期");
-      const payload = { date: dateInput.value, source: $("receiptSource").value, period: $("receiptPeriod").value,
+      const payload = { date: dateInput.value, source: view.dataset.providerSource || sourceInput.value, period: $("receiptPeriod").value,
         splitEffort: $("receiptEffort").checked, splitSpeed: $("receiptSpeed").checked, sort: $("receiptSort").value };
       const bounds = window.ReceiptModel.range(payload.date, payload.period);
       $("receiptRangeHint").textContent = `${bounds.label} · ${payload.period === "week" ? "周一至周日" : "本机自然周期"} · 日期可选周期内任一天`;
@@ -59,10 +61,9 @@
   });
   $("receiptEffort").addEventListener("change", generate);
   $("receiptSpeed").addEventListener("change", generate);
-  $("receiptSource").addEventListener("change", generate);
+  sourceInput.addEventListener("change", generate);
   $("receiptSort").addEventListener("change", generate);
   $("receiptRefresh").addEventListener("click", generate);
-  document.querySelector('[data-tab="receipt"]').addEventListener("click", generate);
   save.addEventListener("click", async () => {
     if (!ready || saving) return;
     saving = true; save.disabled = true;
@@ -86,6 +87,20 @@
     } catch (error) { if (id === requestId) status.textContent = `保存失败：${error.message || error}`; }
     finally { saving = false; save.disabled = !ready; }
   });
-  // Populate a restored receipt tab as well as a newly opened one.
-  window.widget.getSettings().then((settings) => { if (settings.activeTab === "receipt" && !requestId) generate(); }).catch(() => {});
+  let activeScope;
+  function syncContext() {
+    const scope = view.classList.contains("active") ? view.dataset.providerSource || "features" : null;
+    if (scope === activeScope) return;
+    activeScope = scope;
+    sourceInput.closest("label").hidden = Boolean(view.dataset.providerSource);
+    if (scope) generate();
+    else {
+      requestId += 1;
+      rendering?.abort();
+      ready = null;
+      save.disabled = true;
+    }
+  }
+  new MutationObserver(syncContext).observe(view, { attributes: true, attributeFilter: ["class", "data-provider-source"] });
+  syncContext();
 })();

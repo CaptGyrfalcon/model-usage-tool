@@ -2,7 +2,8 @@
 const { app, BrowserWindow } = require('electron');
 const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '..');
-app.setPath('userData', path.join(root, 'out/kimi-ui-profile'));
+const output = process.env.WIDGET_TEST_OUTPUT || path.join(root, 'out/kimi-ui');
+app.setPath('userData', process.env.WIDGET_TEST_OUTPUT ? path.join(output, 'profile') : path.join(root, 'out/kimi-ui-profile'));
 app.disableHardwareAcceleration();
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ width: 620, height: 960, show: false,
@@ -11,7 +12,7 @@ app.whenReady().then(async () => {
   win.webContents.on('console-message', (_event, level, message) => { if (level >= 3) errors.push(message); });
   await win.loadFile(path.join(root, 'src/renderer/index.html'), { query: { preview: '1', tab: 'overview' } });
   await new Promise(resolve => setTimeout(resolve, 500));
-  const output = path.join(root, 'out/kimi-ui'); fs.mkdirSync(output, { recursive: true });
+  fs.mkdirSync(output, { recursive: true });
   const checks = await win.webContents.executeJavaScript(`(async () => {
     const result = {}, d = snapshot.data;
     settings.orbMode=false;settings.compact=false;overviewExpanded.add('kimi');render();
@@ -52,13 +53,15 @@ app.whenReady().then(async () => {
       d.kimi.costs = {month: {equivalentCostCents: 51, pricedEvents: 1, coveragePercent: 50}};
       settings.activeTab='overview';render();
       const okay = document.getElementById('kimiPool').textContent.includes('$0.51')
-        && document.getElementById('kimiPool').textContent.includes('合计仅含已计价请求');
+        && !!document.querySelector('#kimiPool [title="仅统计已计价记录"]');
       d.kimi.costs = original;return okay;
     })();
     settings.activeTab='levels';settings.quotaLevelPool='kimi-300';await loadQuotaTimeline();render();
     result.level = quotaTimeline.pool === 'kimi-300';
     settings.quotaLevelPool='kimi-month-total';await loadQuotaTimeline();render();
-    result.monthNoPace = !quotaTimeline.cycle.reference;
+    result.monthPace = quotaTimeline.cycle.reference?.basis === 'previous-reset'
+      && document.getElementById('uniformNote').textContent.includes('上一次重置时间')
+      && document.getElementById('levelPace').textContent !== '—';
     settings.activeTab='overview';settings.compact=true;render();
     result.compact = document.body.classList.contains('compact') && document.body.scrollWidth <= innerWidth;
     settings.compact=false;await window.widget.toggleFullscreen(true);render();

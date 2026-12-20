@@ -90,7 +90,7 @@ test('weekly date flows to history, forecast and native meters rather than invoi
   const cycle = groupCycles(points, 'cursor-weekly', now)[0]; assert.equal(cycle.startAt, start); assert.equal(cycle.endAt, end);
   const insights = buildQuotaInsights(data, now); assert.equal(insights[0].resetsAt, end); assert.equal(insights[0].label, 'X 共享周额度');
   const meter = meterRows({ data }, now).rows[0].meters[0];
-  assert.equal(meter.value, 97.5); assert.equal(meter.remainingCents, 19500); assert.equal(meter.amountEstimated,true); assert.equal(meter.pace, 5 / 7 * 100);
+  assert.equal(meter.value, 97.5); assert.equal(meter.remainingCents, null); assert.equal(meter.pace, 5 / 7 * 100);
   assert.ok(!meterRows({ data }, now).rows.some(row => row.label === '三方'));
   assert.equal(meterRows({ data }, end).rows[0].meters[0].value, null);
   assert.equal(buildQuotaInsights(data, end)[0].remainingPercent, null);

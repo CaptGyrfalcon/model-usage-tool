@@ -116,8 +116,10 @@ function buildCodexMonthly({ windows = [], shortLimit = "unknown", samples = [],
     let unpricedCount = 0;
     let evidence = "missing";
     const state = end <= now ? "completed" : start <= now ? "current" : "future";
+    let configured = capacitiesByPlan[planType];
+    if (typeof configured === "function") configured = configured(observedCycle);
     const capacity = state === "completed" && planType
-      ? (capacitiesByPlan[planType] ?? capacityFromCycle(samples, events, observedCycle)) : weeklyCapacity;
+      ? (configured ?? capacityFromCycle(samples, events, observedCycle)) : weeklyCapacity;
     // An old plan with no usable price evidence has no defensible dollar total.
     if (!(capacity > 0)) return null;
     if (state === "current") { usedCents = weeklyCapacity * percent(weeklyUsed) / 100; evidence = "live"; }

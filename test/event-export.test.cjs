@@ -18,24 +18,27 @@ const event = (id, extra = {}) => ({ source: "codex", eventKey: `event:${id}`, t
 
 test("exports more than 8000 events exactly once, preserving costs and unknown speed", (t) => {
   const { dir, history } = fixture(t);
-  history.upsertEvents(Array.from({ length: 8205 }, (_, id) => event(id)));
+  history.upsertEvents(Array.from({ length: 8205 }, (_, id) => event(id, {
+    model: "gpt-6.1-terra", cacheWrite: 0, quotaEquivalentCostCents: 12,
+  })));
   const filePath = path.join(dir, "events.json");
   const result = exportUsageEvents(history, { filePath, kind: "json" });
   const rows = JSON.parse(fs.readFileSync(filePath, "utf8"));
   assert.equal(result.count, 8205);
   assert.equal(new Set(rows.map((row) => row.eventKey)).size, 8205);
-  assert.equal(rows[0].equivalentCostCents, 0.123456);
+  assert.equal(rows[0].equivalentCostCents, 0.0031);
+  assert.equal("quotaEquivalentCostCents" in rows[0], false);
   assert.equal(rows[0].fastKnown, false);
   assert.equal(rows[0].cacheRead, 20);
-  assert.deepEqual(rows.slice(0, 40), history.queryEvents().events);
-  assert.deepEqual(rows.slice(40, 80), history.queryEvents({ offset: 40 }).events);
+  assert.deepEqual(rows.slice(0, 40), history.queryEvents({ api: true }).events);
+  assert.deepEqual(rows.slice(40, 80), history.queryEvents({ offset: 40, api: true }).events);
 });
 
 test("search and export share literal wildcard, backslash and source filters", (t) => {
   const { dir, history } = fixture(t);
   history.upsertEvents([event(1, { model: "a_%\\b" }), event(2, { model: "axxb" }),
     event(3, { source: "cursor", model: "a_%\\b" }), event(4, { model: "plain", effort: "high" })]);
-  const expected = history.queryEvents({ sources: "codex", query: "_%\\" }).events;
+  const expected = history.queryEvents({ sources: "codex", query: "_%\\", api: true }).events;
   assert.equal(expected.length, 1);
   const filePath = path.join(dir, "filtered.json");
   exportUsageEvents(history, { filePath, kind: "json", source: "codex", query: "_%\\" });

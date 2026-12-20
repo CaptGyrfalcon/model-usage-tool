@@ -27,7 +27,7 @@ test('historical rates retain consumption and publication dates, cache exact obs
     await assert.rejects(fetchHistoricalUsdRate(h,'2026-02-30',{fetchFn}),/日期无效/);
   }finally{h.close();}
 });
-test('official CNY bills convert to USD through model statistics, trends, receipts and exports without changing Token or request totals',async()=>{
+test('official CNY bill conversion remains in history while API views retain its original billing separately',async()=>{
   const h=new UsageHistory(':memory:');
   try{
     const result=await addHistoricalUsdPricing(h,[event()],{fetchFn:async()=>response()});
@@ -38,13 +38,15 @@ test('official CNY bills convert to USD through model statistics, trends, receip
     h.upsertEvents(result.events);
     const stored=h.getEvents({sources:'deepseek',end:timestamp+1})[0];
     assert.equal(stored.billingAmount,'0.73440524');assert.equal(stored.fxDate,'2026-10-02');
-    const models=buildModelUsage([stored],'all',timestamp+1).sources.deepseek;
-    assert.equal(models.eventCount,105);assert.equal(models.costAvailable,true);assert.equal(models.costCoveragePercent,100);
+    const models=buildModelUsage(h.getApiEvents({sources:'deepseek',end:timestamp+1}),'all',timestamp+1).sources.deepseek;
+    assert.equal(models.eventCount,105);assert.equal(models.costAvailable,false);assert.equal(models.costCoveragePercent,0);
     const trend=getTrendUsage({unit:'day',count:1},timestamp+3600000,h).sources.deepseek;
-    assert.equal(trend.costAvailable,true);
+    assert.equal(trend.costAvailable,false);
     const receipt=getReceipt(h,{source:'deepseek',date:'2026-10-03'});
-    assert.equal(receipt.rows[0].count,105);assert.equal(receipt.rows[0].unpriced,0);assert.equal(receipt.rows[0].costCents,expected);
-    assert.match(receipt.costNote,/官方日账单/);assert.match(csvRow(stored),/CNY,0\.73440524,2026-10-03,0\.14915,2026-10-02/);
+    assert.equal(receipt.rows[0].count,105);assert.equal(receipt.rows[0].unpriced,105);assert.equal(receipt.rows[0].costCents,null);
+    const [listed] = h.queryEvents({api:true}).events;
+    assert.equal(listed.equivalentCostCents,null);
+    assert.match(csvRow(listed),/CNY,0\.73440524,2026-10-03,0\.14915,2026-10-02/);
     h.upsertEvents([{...priced,fxRate:0.2,equivalentCostCents:500}]);
     assert.equal(h.getEvents({sources:'deepseek',end:timestamp+1})[0].fxRate,0.14915);
     assert.equal(h.getEvents({sources:'deepseek',end:timestamp+1})[0].equivalentCostCents,expected);
@@ -87,7 +89,7 @@ test('Harness requests use exclusive Token categories, China holidays and peak b
     assert.equal(stored.fxRate,0.14915);assert.equal(stored.billingBasis.priceDate,'2026-10-05');
     assert.equal(Number(stored.billingAmount),(1300+40+4000)/1e6);
     assert.equal(stored.equivalentCostCents,Number(stored.billingAmount)*0.14915*100);
-    assert.match(getReceipt(h,{source:'deepseek',date:'2026-10-05'}).costNote,/会话估算/);
+    assert.match(getReceipt(h,{source:'deepseek',date:'2026-10-05'}).costNote,/按消费日汇率换算/);
     const future=estimateNativeFee({...parsed,timestamp:Date.parse('2027-01-04T10:00:00+08:00')});
     assert.equal(future.billingBasis.period,'unknown-holiday');
     const fx={...future,fxRate:0.15,fxDate:'2027-01-04',fxSource:'Frankfurter / ECB'};

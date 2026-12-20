@@ -2,6 +2,27 @@ const fs = require('node:fs');
 const { createHash } = require('node:crypto');
 const scanners = new WeakMap();
 const committed = new WeakMap();
+const SNAPSHOT_TABLE = 'codex_checkpoint_snapshots';
+const SPLIT_THRESHOLD = 1000;
+
+function loadSplit(history, saved) {
+  if (!saved.sessionSnapshotsStored) return saved;
+  const { scope, snapshotCount } = saved;
+  const select = history.db.prepare(`SELECT snapshot_key, value FROM ${SNAPSHOT_TABLE} WHERE scope = ? ORDER BY snapshot_key`);
+  const lookup = history.db.prepare(`SELECT value FROM ${SNAPSHOT_TABLE} WHERE scope = ? AND snapshot_key = ?`);
+  // Feed restore one row at a time. The lookup closes over the scope and SQL
+  // statement only, and never becomes part of the serialized checkpoint.
+  saved.state.sessionSnapshots = (function* () {
+    let count = 0;
+    for (const row of select.iterate(scope)) {
+      yield [row.snapshot_key, JSON.parse(row.value)];
+      count++;
+    }
+    if (!Number.isSafeInteger(snapshotCount) || count !== snapshotCount) throw new Error('Invalid split checkpoint');
+  })();
+  saved.state.loadSessionSnapshot = key => JSON.parse(lookup.get(scope, key).value);
+  return saved;
+}
 
 // Check only small boundary blocks, never persist transcript text. Identity,
 // timestamps and boundary hashes detect rotation, truncation and in-place edits.
@@ -60,9 +81,14 @@ function restore(scanner, history, source, scope) {
   const saved = history.loadCache(`scan-checkpoint:${source}:v1`)?.value;
   if (saved?.version === 1 && saved.scope === JSON.stringify(scope)) {
     try {
-      scanner.restore(saved.state);
+      scanner.restore(loadSplit(history, saved).state);
+      if (saved.sessionSnapshotsStored) saved.state.sessionSnapshots = [];
       json = JSON.stringify(saved);
     } catch { scanner.restore(JSON.parse(initial).state); }
+  }
+  // Keep only the compact metadata for split checkpoints; rollback reloads rows.
+  if (saved?.sessionSnapshotsStored && json !== initial) {
+    scanner.dirtySessionSnapshots.clear();
   }
   committed.set(scanner, { json, revision: scanner.checkpointRevision, scope: JSON.stringify(scope), saved: json !== initial });
 }
@@ -73,7 +99,32 @@ function commit(scanner, history, source, scope) {
   const scopeKey = JSON.stringify(scope);
   if (previous?.saved && Number.isSafeInteger(scanner.checkpointRevision)
     && previous.revision === scanner.checkpointRevision && previous.scope === scopeKey) return;
-  const value = { version: 1, scope: scopeKey, state: scanner.checkpoint() };
+  const split = source === 'codex' && history.db && scanner.dirtySessionSnapshots
+    && (scanner.sessionSnapshots.size >= SPLIT_THRESHOLD || JSON.parse(previous?.json || '{}').sessionSnapshotsStored);
+  const value = { version: 1, scope: scopeKey, state: scanner.checkpoint(split ? { omitSessionSnapshots: true } : undefined) };
+  if (split) {
+    const migrating = !JSON.parse(previous?.json || '{}').sessionSnapshotsStored;
+    const dirty = migrating ? scanner.sessionSnapshots.keys() : scanner.dirtySessionSnapshots;
+    value.state.sessionSnapshots = [];
+    value.sessionSnapshotsStored = true;
+    value.snapshotCount = scanner.sessionSnapshots.size;
+    const json = JSON.stringify(value);
+    history.db.exec('BEGIN IMMEDIATE');
+    try {
+      history.db.exec(`CREATE TABLE IF NOT EXISTS ${SNAPSHOT_TABLE} (scope TEXT NOT NULL, snapshot_key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(scope, snapshot_key))`);
+      if (migrating) history.db.prepare(`DELETE FROM ${SNAPSHOT_TABLE} WHERE scope = ?`).run(scopeKey);
+      const put = history.db.prepare(`INSERT INTO ${SNAPSHOT_TABLE}(scope, snapshot_key, value) VALUES(?,?,?) ON CONFLICT(scope, snapshot_key) DO UPDATE SET value=excluded.value`);
+      for (const key of dirty) put.run(scopeKey, key, JSON.stringify(scanner.sessionSnapshots.get(key)));
+      history.saveCacheSerialized(`scan-checkpoint:${source}:v1`, json);
+      history.db.exec('COMMIT');
+    } catch (error) {
+      try { history.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+    scanner.dirtySessionSnapshots.clear();
+    committed.set(scanner, { json, revision: scanner.checkpointRevision, scope: scopeKey, saved: true });
+    return;
+  }
   const json = JSON.stringify(value);
   if (json === previous?.json && previous.saved) {
     previous.revision = scanner.checkpointRevision;
@@ -90,7 +141,9 @@ function rollback(history, source) {
   const scanner = scanners.get(history)?.get(source);
   const state = scanner && committed.get(scanner);
   if (state) {
-    scanner.restore(JSON.parse(state.json).state);
+    const saved = loadSplit(history, JSON.parse(state.json));
+    scanner.restore(saved.state);
+    if (saved.sessionSnapshotsStored) scanner.dirtySessionSnapshots.clear();
     state.revision = scanner.checkpointRevision;
   }
 }

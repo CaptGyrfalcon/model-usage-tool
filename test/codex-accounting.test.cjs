@@ -77,14 +77,25 @@ test('fixed Luna hypothesis survives catalog refresh; Cursor is isolated; Fast e
  assert.ok(Math.abs(normal.equivalentCostCents-248.5)<1e-7);
  assert.ok(Math.abs(priceEvent({...event,fastKnown:true},null).equivalentCostCents-normal.equivalentCostCents*2)<1e-7);
  assert.equal(priceEvent({...event,source:'cursor',fast:false,fastKnown:true},builtInSnapshot()).equivalentCostCents,142);
- const q=accounting.quota({windowMinutes:10080,usedPercent:78},'prolite',999);
- assert.equal(q.inferredRemainingCents,49001);assert.equal(q.localEstimatedCostCents,999);
- assert.ok(Math.abs(q.percentUsed-1.998)<1e-10);assert.equal(q.percentRemaining,98.002);
+ const q=accounting.quota({windowMinutes:10080,usedPercent:78,resetsAt:accounting.PRO_QUOTA_DOUBLED_AT+1},'prolite',999);
+ assert.equal(q.inferredRemainingCents,99001);assert.equal(q.localEstimatedCostCents,999);
+ assert.ok(Math.abs(q.percentUsed-0.999)<1e-10);assert.equal(q.percentRemaining,99.001);
+ const previous=accounting.quota({windowMinutes:10080,usedPercent:78,resetsAt:accounting.PRO_QUOTA_DOUBLED_AT},'prolite',999);
+ assert.equal(previous.inferredRemainingCents,49001);
  assert.equal(accounting.capacity('plus',10080),10000);assert.equal(accounting.capacity('prolite',300),null);
+ assert.equal(accounting.capacity('pro500',10080,accounting.PRO_QUOTA_DOUBLED_AT),250000);
+ assert.equal(accounting.capacity('pro50x',10080,accounting.PRO_QUOTA_DOUBLED_AT+1),500000);
+ assert.equal(accounting.capacity('prolite',10080,accounting.PRO_QUOTA_DOUBLED_AT),50000);
+ assert.equal(accounting.capacity('pro10x',10080,accounting.PRO_QUOTA_DOUBLED_AT+1),100000);
+ assert.equal(accounting.capacity('pro200',10080,accounting.PRO_QUOTA_DOUBLED_AT+1),200000);
+ assert.equal(accounting.capacity('pro20x',10080,accounting.PRO_QUOTA_DOUBLED_AT+1),200000);
+ assert.equal(accounting.planName('prolite'),'Pro 10×');
+ assert.equal(accounting.planName('pro50x'),'Pro 50×');
+ assert.equal(accounting.planName('pro'),'Pro 20×');
 });
 
 test('configured first-party capacities use dollars regardless of the server percentage',()=>{
- for(const [plan,total] of [['plus',10000],['prolite',50000],['pro',200000]]){
+ for(const [plan,total] of [['plus',10000],['prolite',100000],['pro',200000]]){
   const q=accounting.quota({windowMinutes:10080,usedPercent:99},plan,total*.123456);
   assert.ok(Math.abs(q.percentUsed-12.3456)<1e-10);
   assert.ok(Math.abs(q.inferredRemainingCents-total*.876544)<1e-8);

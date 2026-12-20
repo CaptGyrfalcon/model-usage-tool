@@ -17,7 +17,7 @@ function csvRow(event) {
     event.equivalentCostCents == null ? "" : (Number(event.equivalentCostCents) / 100).toFixed(6),
     event.billingCurrency, event.billingAmount, event.billingDate, event.fxRate, event.fxDate, event.fxSource,
     event.billingKind, event.billingBasis ? JSON.stringify(event.billingBasis) : "",
-    event.tierSource,
+    event.tierSource, event.usageOrigin,
   ].map(csvCell).join(",");
 }
 
@@ -31,9 +31,9 @@ function exportUsageEvents(history, { filePath, kind, source = "all", query = ""
   try {
     fd = fs.openSync(temp, "wx", 0o600);
     fs.writeFileSync(fd, kind === "csv"
-      ? "\uFEFF时间,来源,模型,effort,速度,输入,写缓存,读缓存,输出,美元等效,原币币种,原币金额,消费日期,美元汇率,汇率日期,汇率来源,费用性质,估算依据,速度依据\r\n" : "[\n");
+      ? "\uFEFF时间,来源,模型,effort,速度,输入,写缓存,读缓存,输出,官方 API 费用（USD）,原币币种,原币金额,消费日期,美元汇率,汇率日期,汇率来源,费用性质,估算依据,速度依据,调用来源\r\n" : "[\n");
     let buffer = "";
-    for (const event of history.iterateEvents({ sources: source === "all" ? undefined : source, query })) {
+    for (const event of history.iterateEvents({ sources: source === "all" ? undefined : source, query, api: true })) {
       buffer += kind === "csv" ? `${csvRow(event)}\r\n` : `${count ? ",\n" : ""}${JSON.stringify(event)}`;
       count += 1;
       if (buffer.length >= 65536) { fs.writeFileSync(fd, buffer); buffer = ""; }

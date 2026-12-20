@@ -77,6 +77,7 @@ let settings = {
   fullscreenProvider: "all",
   modelRange: "month1",
   modelPrecision: "coarse",
+  modelProviderDimension: "model",
   modelView: "list",
   modelMetric: "total",
   trendRange: "day",
@@ -223,13 +224,19 @@ function toneClass(pct) {
   return "healthy";
 }
 
+function orbSourceIsFree(d, source) {
+  const provider = source === "cursor" ? d : d?.[source];
+  return window.OfficialQuota.isFreePlan(provider?.planName, source)
+    || window.OfficialQuota.isFreePlan(provider?.subscription?.planName, source);
+}
+
 function quotaPools(d) {
   if (!d) return [];
   const pools = [];
   const now = Date.now();
   const addPool = (id, name, quota, detail, precision, source) => {
     const remaining = window.OfficialQuota.remaining(quota, now);
-    if (remaining == null) return;
+    if (remaining == null || orbSourceIsFree(d, source)) return;
     const dollars = window.OfficialQuota.dollarQuota(quota);
     pools.push({
       id, name, source, detail, precision, remaining, used: 100 - remaining,
@@ -252,13 +259,15 @@ function quotaPools(d) {
     addPool(`claude-window-${quota.windowMinutes}`, `Claude · ${quota.name}`, quota,
       claudeQuotaTiming(quota), 0, "claude");
   }
-  for (const source of ["devin", "kimi", "antigravity", "zcode"]) {
-    for (const quota of d[source]?.quota?.windows || []) {
+  for (const [source, provider] of [
+    ["devin", d.devin], ["kimi", d.kimi], ["antigravity", d.antigravity], ["zcode", d.zcode],
+  ]) {
+    for (const quota of provider?.quota?.windows || []) {
       const id = source === "devin" ? `devin-window-${quota.windowMinutes}` : quota.id;
       const detail = source === "zcode"
         ? [zcodeQuotaAmount(quota), zcodeQuotaTiming(quota)].filter(Boolean).join(" · ")
         : formatQuotaReset(quota.resetsAt) || "重置时间未知";
-      const cached = d[source].subscription?.cached || quota.cached ? " · 缓存" : "";
+      const cached = provider.subscription?.cached || quota.cached ? " · 缓存" : "";
       addPool(id, `${sourceName(source)} · ${quota.name}`, quota, detail + cached, 2, source);
     }
   }
@@ -271,13 +280,50 @@ function claudeQuotaWindows(claude) {
 }
 
 function usagePools(d) {
-  const pools = quotaPools(d);
+  const pools = pairAntigravityPools(d, quotaPools(d));
   const scales = window.LiquidPool.sizeScales(pools);
-  return pools.map((pool, index) => ({ ...pool, sizeScale: scales[index] }));
+  return pools.map((pool, index) => {
+    const sized = { ...pool, sizeScale: scales[index] };
+    if (!pool.shortId) return sized;
+    const { total, immediate } = window.LiquidPool.dualWindowLevels(pool.weeklyPool?.remaining, pool.shortPool?.remaining);
+    const layers = [
+      { ...window.LiquidPool.layerTone("cursor-models"), id: "immediate", level: immediate },
+      { ...window.LiquidPool.layerTone(immediate == null ? "codex-unknown" : "codex-weekly"),
+        id: "week", level: total },
+    ];
+    return { ...sized, layers };
+  });
 }
 
 function orbPools(d, displayMode = settings.orbDisplayMode) {
-  return displayMode === "pool" ? usagePools(d) : quotaPools(d);
+  if (displayMode === "pool") return usagePools(d);
+  const pools = quotaPools(d);
+  return displayMode === "quota" ? pairAntigravityPools(d, pools) : pools;
+}
+
+function pairAntigravityPools(d, pools) {
+  if (!pools.some(pool => pool.source === "antigravity")) return pools;
+  const pairs = new Map();
+  for (const quota of d?.antigravity?.quota?.windows || []) {
+    const period = quota.windowMinutes === 10080 ? "week" : quota.windowMinutes === 300 ? "short" : null;
+    if (!period || !quota.group || !quota.id) continue;
+    if (!pairs.has(quota.group)) pairs.set(quota.group, {});
+    pairs.get(quota.group)[period] ??= quota.id;
+  }
+  const byId = new Map(pools.map(pool => [pool.id, pool]));
+  const merged = new Map();
+  for (const [group, { week, short }] of pairs) {
+    if (!week || !short) continue;
+    const weeklyPool = byId.get(week);
+    const shortPool = byId.get(short);
+    const visible = weeklyPool || shortPool;
+    if (!visible) continue;
+    const pair = { ...visible, id: week, shortId: short, name: `Antigravity · ${group}`,
+      weeklyPool, shortPool };
+    merged.set(week, pair);
+    merged.set(short, pair);
+  }
+  return [...new Set(pools.map(pool => merged.get(pool.id) || pool))];
 }
 
 function codexQuotaWindows(codex) {
@@ -328,16 +374,14 @@ function quotaInsightsForDisplay(d) {
     });
 }
 
-function selectedQuotaPool(pools) {
-  // A missing/expired Kimi window remains an unknown Kimi selection.
-  if (String(settings.orbPool).startsWith("antigravity-")) return pools.find(pool => pool.id === settings.orbPool);
-  if (String(settings.orbPool).startsWith("zcode-")) return pools.find(pool => pool.id === settings.orbPool);
-  if (String(settings.orbPool).startsWith("kimi-")) return pools.find(pool => pool.id === settings.orbPool);
-  return pools.find((pool) => pool.id === settings.orbPool)
-    || (String(settings.orbPool).startsWith("codex-") ? pools.find((pool) => pool.source === "codex") : null)
-    || (String(settings.orbPool).startsWith("claude-") ? pools.find((pool) => pool.source === "claude") : null)
-    || (String(settings.orbPool).startsWith("devin-") ? pools.find((pool) => pool.source === "devin") : null)
-    || pools[0];
+function selectedQuotaPool(pools, d = snapshot.data) {
+  const id = settings.orbPool;
+  const selected = pools.find(pool => pool.id === id || (pool.shortId && pool.shortId === id));
+  if (selected) return selected;
+  const source = String(id).split("-")[0];
+  if (["antigravity", "zcode", "kimi"].includes(source) && !orbSourceIsFree(d, source)) return undefined;
+  const fallback = ["codex", "claude", "devin"].includes(source) ? pools.find(pool => pool.source === source) : null;
+  return fallback || pools[0];
 }
 
 function currentTankShape() {
@@ -345,7 +389,8 @@ function currentTankShape() {
 }
 
 function officialCombinedPools(pools) {
-  return pools.filter((pool) => pool.capacityCents > 0 && pool.remainingCents != null);
+  return pools.flatMap(pool => pool.shortId ? [pool.weeklyPool, pool.shortPool] : [pool])
+    .filter(pool => pool?.capacityCents > 0 && pool.remainingCents != null);
 }
 
 function poolViewCombined() {
@@ -459,10 +504,8 @@ function drawLiquidCanvas(canvas, config, levels, time) {
     for (let index = config.layers.length - 1; index >= 0; index -= 1) {
       const layer = config.layers[index];
       const level = animated[layer.id] ?? layer.level;
-      if (!(level > 0.01)) continue;
-      liquidFill(ctx, rect.width, rect.height, level, time, {
-        top: layer.top, bottom: layer.bottom, phase: layer.phase, amplitude: layer.amplitude,
-      });
+      if (layer.level == null || !(level > 0.01)) continue;
+      liquidFill(ctx, rect.width, rect.height, level, time, layer);
     }
   } else {
     if (config.windowed) {
@@ -599,7 +642,7 @@ function triggerLiquidRefresh(effect) {
   if (reducedMotion() || document.hidden) return;
   if (!(Number(effect?.amountCents) > 0)) return;
   const cards = [...document.querySelectorAll("[data-usage-pool]")];
-  const card = cards.find((element) => element.dataset.usagePool === effect?.id)
+  const card = cards.find((element) => element.dataset.usagePool === effect.id || (element.dataset.shortPool && element.dataset.shortPool === effect.id))
     || (poolViewCombined() ? cards.find((element) => element.dataset.usagePool === "usage-combined") : null);
   const damage = card?.querySelector(".orb-damage");
   const drain = card?.querySelector(".orb-drain");
@@ -629,7 +672,7 @@ function recordLiquidSnapshot(next, animate = true) {
   if (!next?.data || next.loading) return;
   const snapshotAt = Number(next.fetchedAt || next.data.fetchedAt) || Date.now();
   if (lastLiquidSnapshotAt != null && snapshotAt <= lastLiquidSnapshotAt) return;
-  const pools = usagePools(next.data);
+  const pools = quotaPools(next.data);
   const nextBaseline = new Map(pools.map((pool) => [pool.id, pool]));
   if (animate && liquidPoolBaseline.size && settings.orbMode && settings.orbDisplayMode === "pool") {
     for (const pool of pools) {
@@ -673,7 +716,10 @@ function handleWindowMotion(sample) {
 }
 
 function renderOrbResets(d) {
-  const insights = quotaInsightsForDisplay(d);
+  const insights = quotaInsightsForDisplay(d).filter(insight => {
+    const source = insight.id === "other-models" ? "cursor" : String(insight.id).split("-")[0];
+    return !orbSourceIsFree(d, source);
+  });
   const compact = settings.orbDisplayMode === "pool";
   const html = insights.length
     ? insights.map((insight) => {
@@ -715,8 +761,9 @@ function renderUsagePoolGallery(pools, tank) {
     combined,
     shape,
     pools: (combined ? [tank] : pools).map((pool) => [
-      pool.id, pool.remaining, pool.detail, pool.capacityCents, pool.sizeScale,
+      pool.id, pool.name, pool.remaining, pool.detail, pool.capacityCents, pool.sizeScale,
       pool.layers?.map((layer) => [layer.id, layer.name, layer.level, layer.remainingCents]),
+      pool.shortId && [pool.weeklyPool?.remaining, pool.weeklyPool?.detail, pool.shortPool?.remaining, pool.shortPool?.detail],
     ]),
   });
   if (gallery.dataset.signature !== signature) {
@@ -732,12 +779,35 @@ function renderUsagePoolGallery(pools, tank) {
   }
 }
 
+const DUAL_QUOTA_LAYER_SUMMARY = "分层示意 · 青绿当前可用 · 蓝紫待 5h 重置";
+
 function renderUsagePoolCard(pool, shape) {
   const remaining = formatRemainingPct(pool.remaining);
   const scale = Number(pool.sizeScale) > 0 ? Number(pool.sizeScale) : 1;
-  return `<article class="usage-pool-card" data-usage-pool="${escapeHtml(pool.id)}">
+  const periods = pool.shortId ? [
+    [pool.weeklyPool, "week", "周"],
+    [pool.shortPool, "short", "5h"],
+  ].map(([quota, id, name]) => ({
+    id, name, detail: quota?.detail, percent: quota ? formatRemainingPct(quota.remaining) : "—",
+  })) : null;
+  const layerSummary = periods && (pool.weeklyPool && pool.shortPool
+    ? DUAL_QUOTA_LAYER_SUMMARY
+    : "分层待同步");
+  const meterAttributes = periods
+    ? `role="img" aria-label="${escapeHtml([pool.name, ...periods.map(period => `${period.name}剩余 ${period.percent}`)].join(" · "))}"`
+    : `role="meter" aria-label="${escapeHtml(pool.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Number(pool.remaining).toFixed(2)}"`;
+  const layerKey = pool.weeklyPool && pool.shortPool
+    ? `<span class="usage-pool-layer-key" title="${layerSummary}"><b>当前可用</b><b>待 5h 重置</b></span>`
+    : `<span>${layerSummary}</span>`;
+  const details = periods ? `<div class="usage-pool-periods">${periods.map(period =>
+    `<div data-period="${period.id}" title="${escapeHtml(period.detail || "等待额度采样")}">
+      <small>${period.name}剩余</small><strong>${period.percent}</strong>
+    </div>`).join("")}</div>${layerKey}`
+    : `<strong>${remaining}<small> 剩余</small></strong><span>${escapeHtml(pool.detail)}</span>`;
+  const shortId = periods ? ` data-short-pool="${escapeHtml(pool.shortId)}"` : "";
+  return `<article class="usage-pool-card" data-usage-pool="${escapeHtml(pool.id)}"${shortId}>
     <div class="usage-pool-slot">
-      <div class="usage-pool-tank" data-tank-shape="${escapeHtml(shape)}" data-tank-scale="${scale.toFixed(4)}" role="meter" aria-label="${escapeHtml(pool.name)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Number(pool.remaining).toFixed(2)}">
+      <div class="usage-pool-tank" data-tank-shape="${escapeHtml(shape)}" data-tank-scale="${scale.toFixed(4)}" ${meterAttributes}${layerSummary ? ` title="${layerSummary}"` : ""}>
         <span class="usage-pool-glass" aria-hidden="true"></span>
         <canvas class="usage-liquid" data-pool-id="${escapeHtml(pool.id)}" aria-hidden="true"></canvas>
         <i class="orb-drain" aria-hidden="true"></i>
@@ -746,8 +816,7 @@ function renderUsagePoolCard(pool, shape) {
     </div>
     <div class="usage-pool-info">
       <b>${escapeHtml(pool.name)}</b>
-      <strong>${remaining}<small> 剩余</small></strong>
-      <span>${escapeHtml(pool.detail)}</span>
+      ${details}
     </div>
   </article>`;
 }
@@ -777,6 +846,38 @@ function renderCombinedPoolCard(tank, shape) {
   </article>`;
 }
 
+function renderDualQuotaOrb(ring, pool) {
+  const { weeklyPool, shortPool } = pool;
+  const week = weeklyPool?.remaining ?? null;
+  const short = shortPool?.remaining ?? null;
+  const levels = window.LiquidPool.dualWindowLevels(week, short);
+  const minimumArc = 10 / 3.6;
+  const total = levels.total > 0 ? Math.max(levels.total, minimumArc) : 0;
+  const shortEnd = levels.immediate > 0 ? Math.min(total, Math.max(levels.immediate, 22 / 3.6)) : 0;
+  const weekOnly = total - shortEnd;
+  const gap = shortEnd > 0 && weekOnly > 4 / 3.6 ? Math.min(5 / 3.6, weekOnly * 0.35) : 0;
+  ring.className = levels.immediate == null ? "orb-ring quota-mode dual-quota unknown-split" : "orb-ring quota-mode dual-quota";
+  ring.style.setProperty("--orb-short-end", `${shortEnd}%`);
+  ring.style.setProperty("--orb-week-start", `${shortEnd + gap}%`);
+  ring.style.setProperty("--orb-used-end", `${total}%`);
+  const display = value => value == null ? "—" : formatCursorPct(value);
+  const summary = `周剩余 ${display(week)} · 5h 剩余 ${display(short)}`;
+  const layerSummary = levels.immediate == null ? "分层待同步" : DUAL_QUOTA_LAYER_SUMMARY;
+  const resetDetail = [
+    weeklyPool && `周 ${weeklyPool.detail}`, shortPool && `5h ${shortPool.detail}`,
+  ].filter(Boolean).join(" · ");
+  ring.setAttribute("aria-label", `${pool.name}剩余额度`);
+  ring.setAttribute("aria-valuenow", String(week ?? short));
+  ring.setAttribute("aria-valuetext", summary);
+  ring.title = [summary, layerSummary, resetDetail].filter(Boolean).join("\n");
+  $("orbPercent").textContent = display(week);
+  $("orbValueLabel").textContent = "周剩余";
+  $("orbCapacity").textContent = `5h 剩余 ${display(short)}`;
+  $("orbPoolName").textContent = pool.name;
+  $("orbPoolDetail").textContent = layerSummary;
+  scheduleGliderSync();
+}
+
 function renderOrb(d) {
   if (!settings.orbMode || windowState.fullscreen) { stopLiquidAnimation(); return; }
   const displayMode = ["quota", "speed", "pool"].includes(settings.orbDisplayMode) ? settings.orbDisplayMode : "quota";
@@ -784,10 +885,10 @@ function renderOrb(d) {
   const pools = orbPools(d, displayMode);
   const officialPools = displayMode === "pool" ? officialCombinedPools(pools) : [];
   const tank = settings.orbPoolCombined && officialPools.length ? window.LiquidPool.combinedTank(officialPools) : null;
-  const poolCaption = document.querySelector(".orb-footer-pool");
-  if (poolCaption) poolCaption.textContent = "水位表示官方剩余额度";
-  const selected = displayMode === "pool" ? pools[0] : selectedQuotaPool(pools);
+  const selected = displayMode === "pool" ? pools[0] : selectedQuotaPool(pools, d);
   const ring = $("orbRing");
+  ring.title = "";
+  ring.setAttribute("aria-label", displayMode === "pool" ? "可用额度比例" : "额度已用比例");
   renderOrbResets(d);
   renderOrbShapeSwitch();
   document.body.dataset.tankShape = currentTankShape();
@@ -816,14 +917,21 @@ function renderOrb(d) {
     ring.style.setProperty("--orb-used", "0");
     ring.className = `orb-ring ${displayMode}-mode`;
     ring.removeAttribute("aria-valuenow");
+    ring.removeAttribute("aria-valuetext");
     $("orbPercent").textContent = "—";
     $("orbValueLabel").textContent = displayMode === "pool" ? "可用" : "已用";
     $("orbCapacity").textContent = "";
-    const antigravitySelected = String(settings.orbPool).startsWith("antigravity-");
-    const zcodeSelected = String(settings.orbPool).startsWith("zcode-");
-    const kimiSelected = String(settings.orbPool).startsWith("kimi-");
+    const selectedSource = String(settings.orbPool).split("-")[0];
+    const showUnavailable = !orbSourceIsFree(d, selectedSource);
+    const antigravitySelected = showUnavailable && selectedSource === "antigravity";
+    const zcodeSelected = showUnavailable && selectedSource === "zcode";
+    const kimiSelected = showUnavailable && selectedSource === "kimi";
     $("orbPoolName").textContent = antigravitySelected ? "Antigravity" : zcodeSelected ? "ZCode" : kimiSelected ? "Kimi Code" : snapshot.loading ? "正在同步" : "暂无额度";
     $("orbPoolDetail").textContent = antigravitySelected ? String(settings.orbPool).startsWith("antigravity-model-") ? "旧逐模型额度已停用，请选择官方共享组" : d?.antigravity?.subscription?.error || "额度未知，等待本机官方客户端采样" : zcodeSelected ? d?.zcode?.subscription?.error || "额度未知或已重置，等待新采样" : kimiSelected ? d?.kimi?.subscription?.error || "额度未知或已重置，等待新采样" : snapshot.error || "等待可用额度池";
+    return;
+  }
+  if (displayMode === "quota" && selected.shortId) {
+    renderDualQuotaOrb(ring, selected);
     return;
   }
   const pct = (value) => selected.precision === 2 ? formatCursorPct(value) : formatPct(value);
@@ -841,7 +949,7 @@ function renderOrb(d) {
   ring.style.setProperty("--orb-normal-end", `${normalEnd.toFixed(3)}%`);
   ring.style.setProperty("--orb-fast-end", `${fastEnd.toFixed(3)}%`);
   ring.style.setProperty("--orb-used-end", `${selected.used.toFixed(3)}%`);
-  ring.className = `orb-ring ${displayMode}-mode${displayMode === "speed" && fastPoints > 0.001 ? " has-fast" : ""}`;
+  ring.className = `orb-ring ${displayMode}-mode`;
   const meterValue = displayMode === "pool" ? selected.remaining : selected.used;
   ring.setAttribute("aria-valuenow", Number(meterValue).toFixed(1));
   ring.setAttribute("aria-valuetext", `${selected.name}${displayMode === "pool" ? "可用" : "已用"}${formatPct(meterValue)}`);
@@ -873,7 +981,7 @@ function renderOrb(d) {
 function changeOrbPool(direction) {
   const pools = orbPools(snapshot.data);
   if (pools.length < 2) return;
-  const selected = selectedQuotaPool(pools);
+  const selected = selectedQuotaPool(pools, snapshot.data);
   const current = Math.max(0, pools.findIndex((pool) => pool.id === selected?.id));
   const next = pools[(current + direction + pools.length) % pools.length];
   settings.orbPool = next.id;
@@ -1149,7 +1257,7 @@ function overviewAntigravity(d) {
     chips: overviewStatusChips(d.sourceStatus?.antigravity || { cached: provider.subscription?.cached }),
     metric: overviewTokens(provider.tokens?.today?.total),
     body: body || `<p class="ov-empty">官方共享额度待同步</p>`,
-    detail: overviewMetering(d, "antigravity", provider.tokens?.month?.total, "Antigravity 官方客户端"),
+    detail: provider.tokenUsageSupported ? overviewMetering(d, "antigravity", provider.tokens?.month?.total, "Antigravity 官方客户端") : "",
   };
 }
 
@@ -1217,7 +1325,7 @@ function overviewHeroHtml(d) {
     const value = Number(item.total) || 0;
     const height = peak > 0 && value > 0 ? Math.max(2, (value / peak) * 34) : 1.2;
     const state = item.start > now ? "future" : item.end > now ? "current" : value > 0 ? "" : "idle";
-    return `<rect class="${state}" x="${index * 10 + 1.5}" y="${(36 - height).toFixed(2)}" width="7" height="${height.toFixed(2)}" rx="1.5"><title>${escapeHtml(item.label || "")} · ${formatTokens(value)} Token</title></rect>`;
+    return `<rect class="${state}" x="${index * 10 + 1.5}" y="${(36 - height).toFixed(2)}" width="7" height="${height.toFixed(2)}" rx="0"><title>${escapeHtml(item.label || "")} · ${formatTokens(value)} Token</title></rect>`;
   }).join("");
   const shares = OVERVIEW_SOURCES.map((source) => ({ source, value: trendSum(d.sources?.[source]?.trends?.day, "total") }))
     .filter((item) => item.value > 0);
@@ -1234,7 +1342,7 @@ function overviewHeroHtml(d) {
   return `<section class="ov-hero" aria-label="今日用量">
     <div class="ov-hero-top">
       <div class="ov-hero-main">
-        <span>今日总 Token<small>含缓存</small></span>
+        <span>今日总 Token</span>
         <strong>${formatTokens(today.total)}</strong>
       </div>
       <div class="ov-hero-cost"${partial ? ` title="部分请求缺少单价，未计入；30 天计价覆盖 ${formatPct(coverage)}"` : ""}>
@@ -1278,7 +1386,7 @@ function rememberActivity(activity) {
 function overviewActivityHtml(activity) {
   if (!activity?.weeks?.length) return "";
   rememberActivity(activity);
-  const summary = `有用量 ${formatInteger(activity.activeDays)} 天 · 最高 ${formatTokens(activity.peak)} · 深浅只比较这 53 周`;
+  const summary = `有用量 ${formatInteger(activity.activeDays)} 天 · 峰值 ${formatTokens(activity.peak)}`;
   const months = activity.weeks.map((week) => `<span>${escapeHtml(week.label || "")}</span>`).join("");
   const weekdayMarks = ["一", "", "三", "", "五", "", ""];
   const cells = activity.weeks.flatMap((week) => week.days).map((day) => {
@@ -1288,7 +1396,7 @@ function overviewActivityHtml(activity) {
   }).join("");
   return `<section class="ov-heat" aria-label="近 53 周每日总 Token，合计 ${formatTokens(activity.total)}。${escapeHtml(summary)}">
     <div class="ov-heat-head">
-      <span>每日 Token<small>近 53 周 · 周一至周日 · 含缓存</small></span>
+      <span>每日 Token</span>
       <b>${formatTokens(activity.total)}</b>
     </div>
     <div class="ov-heat-plot" aria-hidden="true">
@@ -1360,7 +1468,7 @@ function renderOverview(d) {
   const missing = OVERVIEW_SOURCES.filter((_source, index) => !items[index]);
   const html = `${overviewHeroHtml(d)}
     ${overviewActivityHtml(d.activity)}
-    <h3 class="ov-label ov-label-quota">额度与余额<small>点击卡片查看明细</small></h3>
+    <h3 class="ov-label ov-label-quota">额度与余额</h3>
     <div class="ov-sources">
       ${items.filter(Boolean).map(overviewSourceHtml).join("")}
       ${missing.length ? `<section class="ov-missing" aria-label="未连接的来源">${missing.map((source) =>
@@ -1398,9 +1506,9 @@ function providerOverviewHtml(d, source) {
   const costKnown = week.some((bucket) => bucket.pricedEquivalentCostCents != null);
   const chartPeak = Math.max(1, ...week.map((bucket) => Number(bucket.total) || 0));
   const metrics = [
-    ["今日总 Token", item?.metric || (day.length && hasUsage ? formatTokens(trendSum(day, "total")) : "—"), "含缓存"],
-    ["近 7 天总 Token", week.length && hasUsage ? formatTokens(trendSum(week, "total")) : "—", "按本机自然日"],
-    ["近 7 天 API 费用", costKnown ? formatUsd(trendSum(week, "pricedEquivalentCostCents")) : "—", costKnown ? "仅统计已计价用量" : "暂无可计价用量"],
+    ["今日总 Token", item?.metric || (day.length && hasUsage ? formatTokens(trendSum(day, "total")) : "—")],
+    ["近 7 天总 Token", week.length && hasUsage ? formatTokens(trendSum(week, "total")) : "—"],
+    ["近 7 天 API 费用", costKnown ? formatUsd(trendSum(week, "pricedEquivalentCostCents")) : "—"],
   ];
   const chart = week.length && hasUsage ? `<ol class="provider-week" aria-label="最近 7 天每日总 Token">
     ${week.map((bucket) => {
@@ -1410,7 +1518,7 @@ function providerOverviewHtml(d, source) {
       return `<li title="${escapeHtml(label)} · ${formatTokens(amount)} Token"><span>${formatTokens(amount)}</span><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="100" height="100" class="provider-week-track"/><rect x="0" y="${100 - height}" width="100" height="${height}"/></svg><small>${escapeHtml(label)}</small></li>`;
     }).join("")}</ol>` : `<p class="ov-empty">暂无可显示的用量趋势</p>`;
   return `<div class="provider-overview ov-root" data-provider="${source}">
-    <dl class="provider-metrics">${metrics.map(([label, value, note]) => `<div><dt>${label}</dt><dd><strong>${value}</strong><small>${note}</small></dd></div>`).join("")}</dl>
+    <dl class="provider-metrics">${metrics.map(([label, value]) => `<div><dt>${label}</dt><dd><strong>${value}</strong></dd></div>`).join("")}</dl>
     <div class="provider-overview-grid">
       <section class="provider-panel provider-quota">
         ${providerPanelHeader(source === "deepseek" ? "账户余额" : "订阅额度", "levels", "水位历史")}
@@ -1461,6 +1569,7 @@ $('verificationPanel').addEventListener('click',async event=>{
 });
 
 const precisionNotes = {
+  provider: "按模型供应商汇总。无法识别归属的型号归入「未知供应商」。",
   coarse: "只按基础模型合并，Fast 与 thinking effort 均不拆分。",
   speed: "同一模型拆分标准 / Fast，thinking effort 仍合并。",
   exact: "Fast 与每一种 thinking effort 都作为独立型号统计。",
@@ -1472,19 +1581,79 @@ const MODEL_PARTS = [
   { field: "cacheRead", label: "读缓存", className: "cache-read", cost: "cacheReadCostCents" },
   { field: "output", label: "输出", className: "output", cost: "outputCostCents" },
 ];
-const MODEL_PALETTE = ["#7fe0b6", "#8fc8ff", "#f3c277", "#c9a4ff", "#f0a488", "#6fd6d9", "#f28bc0", "#a6df7a", "#8c97ff", "#e8d57a"];
+const MODEL_PALETTE = ["#10b981", "#3b82f6", "#f59e0b", "#8b5cf6", "#f97316", "#06b6d4", "#ec4899", "#84cc16", "#6366f1", "#eab308"];
 const modelExpanded = new Set();
 let modelViewKey = "";
 let modelListHtml = "";
+let modelProviderGroups = [];
+let modelProviderAnchor = null;
+let modelProviderHideTimer = null;
 
 function modelPaletteColor(index) {
-  return index < MODEL_PALETTE.length ? MODEL_PALETTE[index] : `hsl(${(index * 137.508) % 360} 55% 66%)`;
+  return index < MODEL_PALETTE.length ? MODEL_PALETTE[index] : `hsl(${(index * 137.508) % 360} 62% 52%)`;
 }
 
-function modelLogoHtml(model) {
-  const brand = window.ReceiptModel?.provider(model);
+function modelLogoHtml(model, brand = window.ReceiptModel?.provider(model)) {
   const icon = brand && window.ReceiptBrandIcons?.[brand];
   return `<span class="md-logo ${brand || "unknown"}" aria-hidden="true">${icon ? `<img src="${icon}" alt="">` : escapeHtml(String(model || "?").slice(0, 1).toUpperCase())}</span>`;
+}
+
+function modelRowLogoHtml(row) {
+  const brand = row.models ? row.brand ?? OVERVIEW_BRAND_ICONS[row.key] ?? null : undefined;
+  return modelLogoHtml(row.name || row.label, brand);
+}
+
+function modelProviderTarget(row) {
+  return row.models ? ` data-model-provider="${escapeHtml(row.key)}"` : "";
+}
+
+function formatModelProviderCost(cents) {
+  if (cents == null) return "未计价";
+  if (cents > 0 && cents < 1) return "<$0.01";
+  return formatUsd(cents);
+}
+
+function hideModelProviderTooltip() {
+  clearTimeout(modelProviderHideTimer);
+  if (!modelProviderAnchor) return;
+  modelProviderAnchor.removeAttribute("aria-describedby");
+  modelProviderAnchor = null;
+  $("modelProviderTooltip").hidden = true;
+}
+
+function showModelProviderTooltip(event) {
+  const anchor = event.target.closest("[data-model-provider]");
+  if (!anchor) return;
+  clearTimeout(modelProviderHideTimer);
+  if (modelProviderAnchor === anchor) return;
+  const group = modelProviderGroups.find((row) => row.key === anchor.dataset.modelProvider);
+  if (!group) return;
+  hideModelProviderTooltip();
+  modelProviderAnchor = anchor;
+  anchor.setAttribute("aria-describedby", "modelProviderTooltip");
+  const tooltip = $("modelProviderTooltip");
+  $("modelProviderTooltipLabel").textContent = group.label;
+  $("modelProviderTooltipTotal").textContent = formatModelProviderCost(group.costCents);
+  const rows = $("modelProviderTooltipRows");
+  rows.innerHTML = `<div class="md-provider-tooltip-row md-provider-tooltip-header"><span>基础模型</span><span>总 Token</span><span>API 等值费用</span></div>`
+    + group.models.map((model) => `<div class="md-provider-tooltip-row"><b>${escapeHtml(model.label)}</b><span>${formatTokens(model.total)}</span><span>${escapeHtml(formatModelProviderCost(model.costCents))}</span></div>`).join("");
+  tooltip.hidden = false;
+  rows.scrollTop = 0;
+
+  const { left, right, top, bottom } = anchor.getBoundingClientRect();
+  const edge = 10, gap = 6;
+  const maxX = window.innerWidth - tooltip.offsetWidth - edge;
+  const maxY = window.innerHeight - tooltip.offsetHeight - edge;
+  const beside = right + gap <= maxX || left - gap - tooltip.offsetWidth >= edge;
+  const x = right + gap <= maxX ? right + gap : beside ? left - gap - tooltip.offsetWidth : left;
+  const y = beside ? top : bottom + gap <= maxY ? bottom + gap : top - gap - tooltip.offsetHeight;
+  tooltip.style.translate = `${Math.max(edge, Math.min(x, maxX))}px ${Math.max(edge, Math.min(y, maxY))}px`;
+}
+
+function deferModelProviderTooltipHide(event) {
+  if (!modelProviderAnchor || modelProviderAnchor.contains(event.relatedTarget) || $("modelProviderTooltip").contains(event.relatedTarget)) return;
+  clearTimeout(modelProviderHideTimer);
+  modelProviderHideTimer = setTimeout(hideModelProviderTooltip, 160);
 }
 
 function modelBarHtml(row, max) {
@@ -1505,20 +1674,20 @@ function modelBarHtml(row, max) {
 }
 
 function modelRowHtml(row, { key, max, sum, precision, costAvailable }) {
-  const label = window.ModelDisplay.format(row, { precision });
+  const label = precision === "provider" ? row.label : window.ModelDisplay.format(row, { precision });
   const open = modelExpanded.has(key);
   const share = sum > 0 ? (Math.max(0, Number(row.total) || 0) / sum) * 100 : 0;
   const priced = costAvailable && row.costCents != null;
   const cost = priced ? formatUsd(row.costCents) : "未计价";
   const inputs = (Number(row.input) || 0) + (Number(row.cacheRead) || 0) + (Number(row.cacheWrite) || 0);
   const cells = MODEL_PARTS.map((part) => `<span class="${part.className}"><small><i></i>${part.label}</small><b>${formatTokens(row[part.field])}</b><em>${formatUsd(row[part.cost])}</em></span>`).join("")
-    + `<span><small>推理 Token</small><b>${formatTokens(row.reasoning)}</b><em>含在输出中</em></span>`
-    + `<span><small>缓存命中率</small><b>${inputs > 0 ? formatPct(((Number(row.cacheRead) || 0) / inputs) * 100) : "—"}</b><em>读缓存 / 全部输入</em></span>`
+    + `<span><small>推理 Token</small><b>${formatTokens(row.reasoning)}</b></span>`
+    + `<span><small>缓存命中率</small><b>${inputs > 0 ? formatPct(((Number(row.cacheRead) || 0) / inputs) * 100) : "—"}</b></span>`
     + `<span><small>API 费用合计</small><b>${cost}</b><em>${formatInteger(row.count)} 次请求</em></span>`
-    + (row.unallocatedCostCents ? `<span><small>未拆分费用</small><b>${formatUsd(row.unallocatedCostCents)}</b><em>无法归入四类</em></span>` : "");
+    + (row.unallocatedCostCents ? `<span><small>未拆分费用</small><b>${formatUsd(row.unallocatedCostCents)}</b></span>` : "");
   return `<article class="md-row${open ? " open" : ""}">
-    <button type="button" class="md-row-head" data-md-toggle="${escapeHtml(key)}" aria-expanded="${open}" title="${escapeHtml(label)} · 展开或收起明细">
-      ${modelLogoHtml(row.name || row.label)}
+    <button type="button" class="md-row-head" data-md-toggle="${escapeHtml(key)}" aria-expanded="${open}"${row.models ? modelProviderTarget(row) : ` title="${escapeHtml(label)} · 展开或收起明细"`}>
+      ${modelRowLogoHtml(row)}
       <span class="md-name"><b>${escapeHtml(label)}</b><small>${formatInteger(row.count)} 次 · 有效 ${formatTokens(row.effective)} · 占 ${share < 0.1 && share > 0 ? "&lt;0.1" : share.toFixed(1)}%</small></span>
       <span class="md-value"><b>${formatTokens(row.total)}</b><small class="${priced ? "" : "unpriced"}">${cost}</small></span>
     </button>
@@ -1528,19 +1697,31 @@ function modelRowHtml(row, { key, max, sum, precision, costAvailable }) {
 }
 
 function renderModels(d) {
+  hideModelProviderTooltip();
+  modelProviderGroups = [];
   const precision = settings.modelPrecision || "coarse";
+  const byProvider = precision === "provider";
+  const providerDimension = settings.modelProviderDimension === "agent" ? "agent" : "model";
   const provider = currentProvider();
   const source = providerScope() || settings.dataSource || "all";
   const donut = settings.modelView === "donut";
   $("modelList").hidden = donut;
   $("modelDonutPanel").hidden = !donut;
+  $("modelProviderSwitch").hidden = !byProvider;
+  document.querySelectorAll("[data-provider-dimension]").forEach((button) => {
+    const selected = button.dataset.providerDimension === providerDimension;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  });
   document.querySelectorAll("[data-model-view]").forEach((button) => {
     const selected = (button.dataset.modelView === "donut") === donut;
     button.classList.toggle("active", selected);
     button.setAttribute("aria-pressed", String(selected));
   });
   document.querySelectorAll("[data-precision]").forEach((button) => {
-    button.classList.toggle("active", button.dataset.precision === precision);
+    const selected = button.dataset.precision === precision;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
   });
   document.querySelectorAll("[data-source]").forEach((button) => {
     button.classList.toggle("active", button.dataset.source === source);
@@ -1561,22 +1742,25 @@ function renderModels(d) {
     $("modelDonutNote").textContent = "";
     return;
   }
-  const viewKey = [source, precision, settings.modelRange, donut ? `donut:${settings.modelMetric}` : "list"].join("|");
+  const viewKey = [source, precision, byProvider ? providerDimension : "", settings.modelRange, donut ? `donut:${settings.modelMetric}` : "list"].join("|");
   const animate = viewKey !== modelViewKey && !reducedMotion() && !document.hidden;
   modelViewKey = viewKey;
   $("modelCount").textContent = `${formatInteger(view.eventCount)} 次`;
   $("modelSubtitle").textContent = `${view.label || "全部"} · ${view.periodLabel || "当前周期"} · 按总 Token（含缓存）排序`;
-  const unknownSpeed = ["all", "codex"].includes(source) ? donut ? " 环状图中 Codex 速度未知的请求并入非 Fast；原始记录不变。" : " Codex 优先持久化服务端响应 service_tier；抓不到响应时回退到本地请求记录，旧记录可能显示速度未知。" : "";
-  $("precisionNote").textContent = source === "antigravity" ? ANTIGRAVITY_USAGE_NOTE : precisionNotes[precision] + unknownSpeed;
-  if (donut) { renderModelDonut(activeUsage, view, animate); return; }
-  const rows = (view.modelBreakdowns?.[precision] || []).slice()
+  const unknownSpeed = !byProvider && ["all", "codex"].includes(source) ? donut ? " 环状图中 Codex 速度未知的请求并入非 Fast；原始记录不变。" : " Codex 优先持久化服务端响应 service_tier；抓不到响应时回退到本地请求记录，旧记录可能显示速度未知。" : "";
+  const note = byProvider && providerDimension === "agent" ? "按发起请求的 Agent 或客户端汇总。" : precisionNotes[precision] + unknownSpeed;
+  $("precisionNote").textContent = source !== "antigravity" ? note : byProvider ? `${note} ${ANTIGRAVITY_USAGE_NOTE}` : ANTIGRAVITY_USAGE_NOTE;
+  const sourceKey = activeUsage.sources[source] ? source : "all";
+  if (donut) { renderModelDonut(activeUsage, view, { source: sourceKey, precision, providerDimension, animate }); return; }
+  const rows = (byProvider ? window.UsageCharts.providerRows(activeUsage.sources, { source: sourceKey, providerDimension }) : (view.modelBreakdowns?.[precision] || []).slice())
     .sort((a, b) => (Number(b.total) || 0) - (Number(a.total) || 0));
+  if (byProvider) modelProviderGroups = rows;
   const max = Math.max(1, ...rows.map((row) => Number(row.total) || 0));
   const sum = rows.reduce((acc, row) => acc + Math.max(0, Number(row.total) || 0), 0);
-  const legend = `<div class="md-legend" aria-hidden="true">${MODEL_PARTS.map((part) => `<span class="${part.className}"><i></i>${part.label}</span>`).join("")}<small>条长为总 Token，相对第一名</small></div>`;
+  const legend = `<div class="md-legend" aria-hidden="true">${MODEL_PARTS.map((part) => `<span class="${part.className}"><i></i>${part.label}</span>`).join("")}</div>`;
   const html = rows.length
     ? legend + rows.map((row) => modelRowHtml(row, {
-      key: `${precision}:${JSON.stringify([row.name || row.label, row.fastKnown === false ? null : Boolean(row.fast), row.effort || ""])}`,
+      key: byProvider ? `${providerDimension === "agent" ? "agent" : "provider"}:${row.key}` : `${precision}:${JSON.stringify([row.name || row.label, row.fastKnown === false ? null : Boolean(row.fast), row.effort || ""])}`,
       max, sum, precision, costAvailable: view.costAvailable,
     })).join("")
     : `<div class="empty-state">所选范围暂无模型明细</div>`;
@@ -1591,18 +1775,20 @@ let modelDonutState = null;
 function modelColor(key) {
   let hash = 0;
   for (const char of key) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) | 0;
-  return `hsl(${Math.abs(hash) % 360} 65% 68%)`;
+  return `hsl(${Math.abs(hash) % 360} 62% 52%)`;
 }
-function renderModelDonut(usage, view, animate = false) {
+function renderModelDonut(usage, view, { source, precision, providerDimension, animate }) {
   const metric = ["total", "effective", "costCents"].includes(settings.modelMetric) ? settings.modelMetric : "total";
   const label = metric === "costCents" ? "API 费用" : metric === "effective" ? "有效 Token" : "总 Token";
+  const groupLabel = precision === "provider" ? providerDimension === "agent" ? "Agent 供应商" : "模型供应商" : "模型";
   const format = metric === "costCents" ? (cents) => cents == null ? "未计价" : formatUsd(cents) : formatTokens;
-  const result = window.UsageCharts.modelSlices(usage.sources, { source: providerScope() || settings.dataSource, precision: settings.modelPrecision, metric });
+  const result = window.UsageCharts.modelSlices(usage.sources, { source, precision, metric, providerDimension });
+  if (precision === "provider") modelProviderGroups = result.rows;
   modelDonutState = { ...result, metric, label };
   document.querySelectorAll("[data-model-metric]").forEach((button) => button.classList.toggle("active", button.dataset.modelMetric === metric));
   $("modelSubtitle").textContent = `${view.label || "全部"} · ${view.periodLabel || "当前周期"} · ${label}占比`;
   const coverage = Number(view.costCoveragePercent);
-  $("modelDonutNote").textContent = `占比按${label}计算，所有模型均保留；悬停或聚焦图例查看详情。${metric === "costCents" ? ` 仅统计已知价格，计价覆盖 ${Number.isFinite(coverage) ? formatPct(coverage) : "未知"}。DeepSeek 本机会话按官方费率和消费日汇率计价。` : ""}`;
+  $("modelDonutNote").textContent = `占比按${label}计算，所有${groupLabel}均保留；悬停或聚焦图例查看详情。${metric === "costCents" ? ` 仅统计已知价格，计价覆盖 ${Number.isFinite(coverage) ? formatPct(coverage) : "未知"}。DeepSeek 本机会话按官方费率和消费日汇率计价。` : ""}`;
   const content = $("modelDonutContent");
   content.classList.toggle("animate", animate);
   if (!result.rows.length) {
@@ -1615,15 +1801,16 @@ function renderModelDonut(usage, view, animate = false) {
   const circles = result.rows.map((row, index) => {
     if (!(row.percent > 0)) return "";
     const length = row.percent > gap * 3 ? row.percent - gap : row.percent;
-    return `<circle class="md-donut-slice" data-donut-index="${index}" cx="100" cy="100" r="74" pathLength="100" fill="none" stroke="${modelPaletteColor(index)}" stroke-width="22" stroke-dasharray="${length.toFixed(3)} ${(100 - length).toFixed(3)}" stroke-dashoffset="${(-row.offset).toFixed(3)}" transform="rotate(-90 100 100)"><title>${escapeHtml(row.label)} · ${escapeHtml(format(row.value))} · ${row.percent.toFixed(2)}%</title></circle>`;
+    const title = row.models ? "" : `<title>${escapeHtml(row.label)} · ${escapeHtml(format(row.value))} · ${row.percent.toFixed(2)}%</title>`;
+    return `<circle class="md-donut-slice" data-donut-index="${index}"${modelProviderTarget(row)} cx="100" cy="100" r="74" pathLength="100" fill="none" stroke="${modelPaletteColor(index)}" stroke-width="22" stroke-dasharray="${length.toFixed(3)} ${(100 - length).toFixed(3)}" stroke-dashoffset="${(-row.offset).toFixed(3)}" transform="rotate(-90 100 100)">${title}</circle>`;
   }).join("");
-  const legend = result.rows.map((row, index) => `<button type="button" class="md-donut-row" data-donut-index="${index}">
-      <svg class="md-dot" viewBox="0 0 10 10" aria-hidden="true"><circle cx="5" cy="5" r="4.5" fill="${modelPaletteColor(index)}"/></svg>
-      ${modelLogoHtml(row.name || row.label)}
+  const legend = result.rows.map((row, index) => `<button type="button" class="md-donut-row" data-donut-index="${index}"${modelProviderTarget(row)}>
+      <svg class="md-dot" viewBox="0 0 10 10" aria-hidden="true"><rect width="10" height="10" rx="0" fill="${modelPaletteColor(index)}"/></svg>
+      ${modelRowLogoHtml(row)}
       <span class="md-name"><b>${escapeHtml(row.label)}</b><small>${formatInteger(row.count)} 次 · ${format(row.value)}</small></span>
       <strong>${row.percent.toFixed(row.percent >= 10 ? 1 : 2)}%</strong>
     </button>`).join("");
-  content.innerHTML = `<div class="md-donut-visual"><svg class="md-donut-svg" viewBox="0 0 200 200" role="img" aria-label="${label}按模型分布"><circle class="md-donut-track" cx="100" cy="100" r="74" fill="none" stroke-width="22"/>${circles}</svg><div class="md-donut-center"><span id="modelDonutLabel">${label}合计</span><strong id="modelDonutValue">${format(result.total)}</strong><small id="modelDonutShare">${result.total > 0 ? `${result.rows.length} 个分组` : "暂无可计算占比的用量"}</small></div></div><div class="md-donut-legend">${legend}</div>`;
+  content.innerHTML = `<div class="md-donut-visual"><svg class="md-donut-svg" viewBox="0 0 200 200" role="img" aria-label="${label}按${groupLabel}分布"><circle class="md-donut-track" cx="100" cy="100" r="74" fill="none" stroke-width="22"/>${circles}</svg><div class="md-donut-center"><span id="modelDonutLabel">${label}合计</span><strong id="modelDonutValue">${format(result.total)}</strong><small id="modelDonutShare">${result.total > 0 ? `${result.rows.length} 个分组` : "暂无可计算占比的用量"}</small></div></div><div class="md-donut-legend">${legend}</div>`;
   scheduleGliderSync();
 }
 function highlightModelDonut(index = -1) {
@@ -1792,27 +1979,27 @@ function chartSvg(series, metric, range, breakdown = false, speedBreakdown = fal
         : "";
       const hitX = left + index * slot;
       const hitbox = `<rect class="chart-hitbox" x="${hitX.toFixed(2)}" y="${top}" width="${slot.toFixed(2)}" height="${plotHeight}" />`;
-      const rail = `<rect class="chart-hover-rail" x="${(hitX + 1).toFixed(2)}" y="${top}" width="${Math.max(2, slot - 2).toFixed(2)}" height="${plotHeight}" rx="4" />`;
+      const rail = `<rect class="chart-hover-rail" x="${(hitX + 1).toFixed(2)}" y="${top}" width="${Math.max(2, slot - 2).toFixed(2)}" height="${plotHeight}" rx="0" />`;
       if (!stacked) {
         const y = baseY - barHeight;
-        return `<g class="chart-column" data-chart-index="${index}">${rail}${hitbox}<rect class="chart-bar" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${barHeight.toFixed(2)}" rx="${Math.min(4, barWidth / 2)}"></rect>${label}</g>`;
+        return `<g class="chart-column" data-chart-index="${index}">${rail}${hitbox}<rect class="chart-bar" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${barHeight.toFixed(2)}" rx="0"></rect>${label}</g>`;
       }
       let y = baseY;
-      const rects = segmentDefs.map((def, segmentIndex) => {
+      const rects = segmentDefs.map((def) => {
         const segment = Math.max(0, segmentValue(item, def));
         const heightValue = segment ? Math.max(1, segment / maxValue * plotHeight) : 0;
         y -= heightValue;
-        return `<rect class="chart-segment ${def.className}"${def.color ? ` fill="${def.color}"` : ""} x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${heightValue.toFixed(2)}" rx="${segmentIndex === segmentDefs.length - 1 ? Math.min(3, barWidth / 2) : 0}"></rect>`;
+        return `<rect class="chart-segment ${def.className}"${def.color ? ` fill="${def.color}"` : ""} x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barWidth.toFixed(2)}" height="${heightValue.toFixed(2)}" rx="0"></rect>`;
       }).join("");
       return `<g class="chart-column" data-chart-index="${index}">${rail}${hitbox}${rects}${label}</g>`;
     })
     .join("");
-  const defs = `<defs><linearGradient id="chartMintGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#86f2c7"/><stop offset="1" stop-color="#2eb884"/></linearGradient></defs>`;
+  const defs = `<defs><linearGradient id="chartMintGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#34d399"/><stop offset="1" stop-color="#10b981"/></linearGradient></defs>`;
   return `<svg class="bar-chart${custom ? " custom-range" : ""}${animate ? " animate" : ""}"${custom ? ` width="${width}"` : ""} viewBox="0 0 ${width} ${height}" role="img" aria-label="消耗柱状图">${defs}${grid}${bars}</svg>`;
 }
 
 function customTrendPayload() {
-  return { count: settings.trendCustomCount || 1, unit: settings.trendCustomUnit || "day" };
+  return { count: settings.trendCustomCount || 1, unit: settings.trendCustomUnit || "day", source: providerScope() || settings.dataSource || "all" };
 }
 
 async function loadCustomTrends() {
@@ -2233,7 +2420,8 @@ function liveQuotaPoints(d) {
       windowMinutes: w.windowMinutes, resetsAt: w.resetsAt, startsAt: w.startsAt,
     })),
     ...(d.antigravity?.subscription?.cached ? [] : d.antigravity?.quota?.windows || []).filter(w => !w.expired && !w.inactive).map(w => ({
-      source: 'antigravity', pool: w.pool, timestamp: w.sampledAt, usedPercent: w.usedPercent, resetsAt: w.resetsAt,
+      source: 'antigravity', pool: w.pool, timestamp: w.sampledAt, usedPercent: w.usedPercent,
+      windowMinutes: w.windowMinutes, resetsAt: w.resetsAt, startsAt: w.startsAt,
     })),
     ...(d.zcode?.subscription?.cached ? [] : d.zcode?.quota?.windows || []).filter(w => !w.expired && !w.notStarted && !w.inactive && !w.cached).map(w => ({
       source: "zcode", pool: w.pool, timestamp: w.sampledAt, usedPercent: w.usedPercent,
@@ -2350,7 +2538,7 @@ function levelChartSvg(series, cycle, timeline = {}, animate = false) {
   // Clip the reference to the existing data domain; never add its end to series.
   const reference = window.UsageCharts.uniformSegment(cycle, minAt, maxAt);
   const uniform = reference.length ? `<polyline class="uniform-line" points="${reference.map((point) => `${xOf(point.at).toFixed(1)},${yOf(point.remainingPercent).toFixed(1)}`).join(" ")}"><title>匀速使用：周期初 100%，周期末 0%</title></polyline>` : "";
-  const defs = `<defs><linearGradient id="levelAreaGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6ee7b7" stop-opacity="0.34"/><stop offset="1" stop-color="#6ee7b7" stop-opacity="0.01"/></linearGradient></defs>`;
+  const defs = `<defs><linearGradient id="levelAreaGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#10b981" stop-opacity="0.24"/><stop offset="1" stop-color="#10b981" stop-opacity="0.01"/></linearGradient></defs>`;
   const crosshair = `<line class="level-crosshair" x1="0" y1="${top}" x2="0" y2="${baseY}"></line>`;
   return `<svg class="bar-chart level-chart${animate ? " animate" : ""}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${balanceMode ? "DeepSeek 余额变化趋势" : "额度水位与匀速使用参考线"}">${defs}${ticks}<polygon class="level-area" points="${area}"></polygon>${uniform}${crosshair}<polyline class="level-line" pathLength="100" points="${points.join(" ")}"></polyline>${dots}${hits}${openingDot}${labels}</svg>`;
 }
@@ -2472,7 +2660,8 @@ function renderLevelChart() {
   $("levelLegendText").textContent = balanceMode ? `${timeline.currency} 余额` : "剩余额度";
   $("levelFootnote").textContent = balanceMode ? (timeline.reconstructedCount
     ? "历史每日余额按官方充值、赠送与扣款账单回算，并与当前钱包核对；日内曲线不代表实际扣款时间。后续数据来自实时查询，余额包含整个账户的消费。"
-    : "余额从首次成功查询开始记录，未采集的时间没有历史数据。余额变化含充值、赠送及其他设备消费，不等同于本机消费。") : "曲线来自每次刷新写入的额度采样；当前点会叠加上一次同步结果。";
+    : "余额从首次成功查询开始记录，未采集的时间没有历史数据。余额变化含充值、赠送及其他设备消费，不等同于本机消费。")
+    : "曲线来自每次刷新写入的额度采样；当前点会叠加上一次同步结果。";
   const cycles = timeline?.cycles || [];
   $("levelCycleSelect").innerHTML = cycles.length
     ? cycles.map((cycle) => `<option value="${escapeHtml(cycle.key)}"${cycle.key === timeline.cycle?.key ? " selected" : ""}>${escapeHtml(cycle.label)}</option>`).join("")
@@ -2576,7 +2765,7 @@ function renderEvents() {
     ? page.events.map((event) => {
       const speed = speedLabel(event);
       const speedEvidence = { 'user-confirmed': '速度由用户确认', 'local-request-observed': '请求发生时采样的本地模型参数', response: '服务端返回的速度证据' }[event.tierSource] || speed.text;
-      const model = window.ModelDisplay.format(event);
+      const model = window.ModelDisplay.format(event, { preserveVariant: true });
       const date = new Date(event.timestamp);
       const key = Number.isFinite(date.getTime()) ? date.toDateString() : "";
       const header = key && key !== day ? `<div class="ev-day">${escapeHtml(dayLabel(date))}</div>` : "";
@@ -2596,7 +2785,7 @@ function renderEvents() {
         ${modelLogoHtml(event.model)}
         <div class="ev-main">
           <div class="ev-title"><b title="${escapeHtml(model)}">${escapeHtml(model)}</b>
-            <div class="ev-meta"><span>${time}</span><span>${sourceName(event.source)}</span>${daily ? `<span>官方日汇总 · ${formatInteger(event.count)} 次请求</span>` : ""}<span class="speed-pill ${speed.className}" title="${escapeHtml(speedEvidence)}">${speed.text}</span></div>
+            <div class="ev-meta"><span>${time}</span><span>${sourceName(event.source)}${event.usageOrigin ? " · " + escapeHtml(event.usageOrigin) : ""}</span>${daily ? `<span>官方日汇总 · ${formatInteger(event.count)} 次请求</span>` : ""}<span class="speed-pill ${speed.className}" title="${escapeHtml(speedEvidence)}">${speed.text}</span></div>
           </div>
           <div class="ev-cost"><b>${escapeHtml(cost)}</b><small>${event.pricingStatus === "official-api-standard" && event.fastKnown === false ? "API · Standard" : "API 费用"}</small></div>
           <div class="ev-comp">${compositionBarHtml(event)}<div class="ev-tokens">${tokens}</div>${billing}</div>
@@ -2645,7 +2834,7 @@ function renderPricing() {
     }).join("")
     : `<option value="">尚无已保存的价目表</option>`;
   $("pricingCount").textContent = `${formatInteger(catalog.rows?.length || 0)} 档`;
-  $("pricingNote").textContent = source === "antigravity" ? ANTIGRAVITY_USAGE_NOTE : "官方 API 价格（美元 / 百万 Token）。缓存写入按保留时长列价。费率未知时显示未计价。";
+  $("pricingNote").textContent = "官方 API 价格（USD / 百万 Token）· 费率未知显示未计价";
   // Consecutive tiers of the same source + model share one card; catalog order is preserved.
   const groups = [];
   for (const row of catalog.rows || []) {
@@ -2747,11 +2936,11 @@ function renderProviderNavigation(scope) {
   const d = snapshot.data;
   const item = source && d ? overviewProviders[source](d) : null;
   const name = source ? sourceName(source) : "全部供应商";
-  const subtitle = item?.sub || (source ? "用量与订阅详情" : "跨供应商用量与额度概览");
+  const subtitle = item?.sub ? `<p>${escapeHtml(item.sub)}</p>` : "";
   const [tone, label] = source ? providerHealth(source) : [];
   const status = source ? `<span class="provider-heading-status"><i class="provider-status-dot" data-tone="${tone}"></i>${label}</span>` : "";
   const icon = providerLogo(scope);
-  const html = `${icon}<div class="provider-heading-copy"><h2>${escapeHtml(name)}</h2><p>${escapeHtml(subtitle)}</p></div>${status}`;
+  const html = `${icon}<div class="provider-heading-copy"><h2>${escapeHtml(name)}</h2>${subtitle}</div>${status}`;
   heading.dataset.provider = scope;
   if (heading.innerHTML !== html) heading.innerHTML = html;
 }
@@ -2779,7 +2968,9 @@ function renderNavigation() {
     selectedCycleKey = null;
   }
   renderedNavigation = { scope, tab: visible };
+  window.widget.viewChanged?.({ tab: visible, source: scope });
   hideChartTooltip();
+  hideModelProviderTooltip();
   for (const button of tabButtons) {
     button.classList.toggle("active", button.dataset.tab === visible);
     button.setAttribute("aria-current", button.dataset.tab === visible ? "page" : "false");
@@ -2876,7 +3067,7 @@ function renderSourceHealth() {
     const healthy = snapshot.ok && state?.ok;
     const text = snapshot.loading ? "同步中" : state?.cached ? "使用缓存" : healthy ? "已同步" : "暂不可用";
     return `<div><span>${label}</span><strong class="${healthy ? "healthy" : "warning"}">${text}</strong>${["deepseek", "devin", "kimi", "zcode", "antigravity"].includes(source) && state?.error ? `<small>${escapeHtml(state.error)}</small>` : ""}</div>`;
-  }).join("")}<small>${snapshot.data?.fetchedAt ? `最近采集 ${escapeHtml(formatDateTime(snapshot.data.fetchedAt))}` : "等待首次采集"} · 历史 ${formatInteger(snapshot.data?.persistence?.count || 0)} 条<br>缓存可能滞后；同步失败不会删除已保存的历史。可点顶栏刷新重试。</small>`;
+  }).join("")}<small>${snapshot.data?.fetchedAt ? `最近采集 ${escapeHtml(formatDateTime(snapshot.data.fetchedAt))}` : "等待首次采集"} · 历史 ${formatInteger(snapshot.data?.persistence?.count || 0)} 条</small>`;
 }
 
 function renderPlanHeader(d) {
@@ -2956,20 +3147,24 @@ function syncGlider(container, activeSelector, instant = false) {
     container.style.setProperty("--glider-o", "0");
     return;
   }
+  const isTabs = container.classList.contains("tabs");
+  const isFullscreen = document.body.classList.contains("fullscreen");
+  const isProvider = document.body.classList.contains("provider-layout");
+  const mode = !isTabs ? "pill" : !isFullscreen ? "dock" : isProvider ? "underline" : "rail";
   const firstInit = !container.classList.contains("has-glider");
+  const modeChanged = container.dataset && container.dataset.gliderMode !== mode;
   if (firstInit) container.classList.add("has-glider");
-  if (firstInit || instant) container.classList.add("glider-instant");
-  const isUnderline = document.body.classList.contains("provider-layout") && container.classList.contains("tabs");
-  const x = active.offsetLeft;
-  const w = active.offsetWidth;
-  container.style.setProperty("--glider-x", `${x}px`);
-  container.style.setProperty("--glider-w", `${w}px`);
-  if (!isUnderline) {
+  if (container.dataset) container.dataset.gliderMode = mode;
+  const snap = firstInit || instant || modeChanged;
+  if (snap) container.classList.add("glider-instant");
+  container.style.setProperty("--glider-x", `${active.offsetLeft}px`);
+  container.style.setProperty("--glider-w", `${active.offsetWidth}px`);
+  if (mode !== "underline") {
     container.style.setProperty("--glider-y", `${active.offsetTop}px`);
     container.style.setProperty("--glider-h", `${active.offsetHeight}px`);
   }
   container.style.setProperty("--glider-o", "1");
-  if (firstInit || instant) {
+  if (snap) {
     void container.offsetWidth;
     container.classList.remove("glider-instant");
   }
@@ -3001,7 +3196,7 @@ function scheduleRender() {
 }
 
 async function setFullscreen(force) {
-  if (fullscreenRequestInFlight || windowState.fullscreenTransition) return;
+  if (!window.widget.toggleFullscreen || fullscreenRequestInFlight || windowState.fullscreenTransition) return;
   if (typeof force === "boolean" && force === Boolean(windowState.fullscreen)) return;
   fullscreenRequestInFlight = true;
   let plan = null;
@@ -3388,6 +3583,13 @@ document.querySelectorAll("[data-precision]").forEach((button) => {
     if (snapshot.data) renderModels(snapshot.data);
   });
 });
+document.querySelectorAll("[data-provider-dimension]").forEach((button) => {
+  button.addEventListener("click", () => {
+    settings.modelProviderDimension = button.dataset.providerDimension;
+    window.widget.saveSettings({ modelProviderDimension: settings.modelProviderDimension });
+    if (snapshot.data) renderModels(snapshot.data);
+  });
+});
 document.querySelectorAll("[data-range]").forEach((button) => {
   button.addEventListener("click", () => {
     settings.trendRange = button.dataset.range;
@@ -3518,19 +3720,7 @@ $("overviewRoot").addEventListener("change", (event) => {
   window.widget?.saveSettings?.({ heatModelSort: Boolean(settings.heatModelSort), heatDollar: Boolean(settings.heatDollar) });
   if (activityHoveredCell?.dataset?.heatDate) fillActivityTooltip(activityHoveredCell);
 });
-$("overviewRoot").addEventListener("pointermove", (event) => {
-  if (!reducedMotion()) {
-    const hero = event.target?.closest?.(".ov-hero");
-    if (hero?.getBoundingClientRect) {
-      const rect = hero.getBoundingClientRect();
-      if (rect.width && rect.height) {
-        hero.style.setProperty("--mx", `${(event.clientX - rect.left).toFixed(1)}px`);
-        hero.style.setProperty("--my", `${(event.clientY - rect.top).toFixed(1)}px`);
-      }
-    }
-  }
-  handleActivityPointerMove(event);
-}, { passive: true });
+$("overviewRoot").addEventListener("pointermove", handleActivityPointerMove, { passive: true });
 $("overviewRoot").addEventListener("pointerleave", () => { if (activityHoveredCell) hideChartTooltip(); });
 $("overviewRoot").addEventListener("click", (event) => {
   const tab = event.target.closest("[data-provider-view]")?.dataset.providerView;
@@ -3598,7 +3788,7 @@ $("modelList").addEventListener("click", (event) => {
 document.querySelectorAll(".ls-logo[data-brand]").forEach((node) => {
   const icon = window.ReceiptBrandIcons?.[OVERVIEW_BRAND_ICONS[node.dataset.brand]];
   node.innerHTML = icon ? `<img src="${icon}" alt="">`
-    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg>';
+    : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="0"/><rect x="13" y="4" width="7" height="7" rx="0"/><rect x="4" y="13" width="7" height="7" rx="0"/><rect x="13" y="13" width="7" height="7" rx="0"/></svg>';
 });
 for (const type of ["pointerover", "focusin", "click"]) {
   $("modelDonutContent").addEventListener(type, (event) => {
@@ -3610,6 +3800,13 @@ $("modelDonutContent").addEventListener("pointerleave", () => highlightModelDonu
 $("modelDonutContent").addEventListener("focusout", (event) => {
   if (!$("modelDonutContent").contains(event.relatedTarget)) highlightModelDonut();
 });
+for (const type of ["pointerover", "focusin"]) $("modelsView").addEventListener(type, showModelProviderTooltip);
+for (const type of ["pointerout", "focusout"]) $("modelsView").addEventListener(type, deferModelProviderTooltipHide);
+$("modelProviderTooltip").addEventListener("pointerenter", () => clearTimeout(modelProviderHideTimer));
+$("modelProviderTooltip").addEventListener("pointerleave", deferModelProviderTooltipHide);
+document.addEventListener("scroll", (event) => {
+  if (modelProviderAnchor && !$("modelProviderTooltip").contains(event.target)) hideModelProviderTooltip();
+}, true);
 $("orbPrevBtn").addEventListener("click", () => changeOrbPool(-1));
 $("orbNextBtn").addEventListener("click", () => changeOrbPool(1));
 document.querySelectorAll("[data-orb-display]").forEach((button) => {
@@ -3695,7 +3892,10 @@ window.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && smartPanelOpen) {
     event.preventDefault();
     setSmartPanel(false);
-  } else if (event.key === "F11" || (event.key === "Escape" && windowState.fullscreen)) {
+  } else if (event.key === "Escape" && modelProviderAnchor) {
+    event.preventDefault();
+    hideModelProviderTooltip();
+  } else if (window.widget.toggleFullscreen && (event.key === "F11" || (event.key === "Escape" && windowState.fullscreen))) {
     event.preventDefault();
     setFullscreen(event.key === "Escape" ? false : undefined);
   } else if (settings.orbMode && event.key === "Escape") {
@@ -3713,13 +3913,13 @@ document.documentElement.addEventListener("mouseleave", () => window.widget.setP
 systemMotion.addEventListener("change", scheduleRender);
 document.addEventListener("visibilitychange", () => {
   document.body.classList.toggle("view-hidden", document.hidden);
-  if (document.hidden) { stopLiquidAnimation(); hideChartTooltip(); }
+  if (document.hidden) { stopLiquidAnimation(); hideChartTooltip(); hideModelProviderTooltip(); }
   else scheduleRender();
 });
 new ResizeObserver(() => {
   if (!document.hidden && settings.orbMode && settings.orbDisplayMode === "pool" && reducedMotion()) drawLiquid(0);
 }).observe($("orbPoolGallery"));
-window.addEventListener("resize", () => scheduleGliderSync(true));
+window.addEventListener("resize", () => { hideModelProviderTooltip(); scheduleGliderSync(true); });
 $("orbPoolGallery")?.addEventListener("wheel", (event) => {
   const gallery = $("orbPoolGallery");
   if (!gallery || gallery.scrollWidth <= gallery.clientWidth) return;
