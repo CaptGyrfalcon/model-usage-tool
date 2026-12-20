@@ -4,6 +4,7 @@ out/
 release/
 coverage/
 backups/
+/work/
 __pycache__/
 _probe*.py
 *.log
